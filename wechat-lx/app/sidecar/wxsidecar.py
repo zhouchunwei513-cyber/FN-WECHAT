@@ -1,0 +1,3109 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""wechat-lx sidecar v5.4: feiniu client 6082 contract + drag-send + https port.
+
+5.4 新增：/api/clip/state|pull|text|image（容器剪贴板双向）、/api/relay/config、/api/transfers，
+并自举容器内 clipwatch.sh。"""
+import base64, hashlib, json, os, re, ssl, subprocess, threading, time, urllib.request, urllib.parse, urllib.error
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+PORT = int(os.environ.get('WX_SIDECAR_PORT', '6082'))
+TLS_PORT = int(os.environ.get('WX_SIDECAR_TLS_PORT', str(PORT + 2)))
+API = os.environ.get('WX_API', 'http://127.0.0.1:6083').rstrip('/')
+DATA = os.environ.get('WX_DATA', '/vol3/@appdata/wechat/data')
+CONTAINER = os.environ.get('WX_CONTAINER', 'wechat-lx')
+DISPLAY = os.environ.get('WX_DISPLAY', ':20')
+LOGF = os.environ.get('WX_SIDECAR_LOG', '/tmp/wxsidecar.log')
+RUN = os.environ.get('WX_RUN_DIR', '/tmp')
+DESKTOP = os.path.join(DATA, 'Desktop')
+BTN_X = int(os.environ.get('WX_SEND_BTN_X', '400'))
+AUTO_SEND = os.environ.get('WX_AUTO_SEND', '0').lower() in ('1', 'true', 'yes', 'on')
+BTN_DY = int(os.environ.get('WX_SEND_BTN_DY', '32'))
+START = time.time()
+JOB = {'id': 0, 'stage': 'idle', 'pct': 0, 'msg': '', 'name': '', 'ok': None, 'ts': 0, 'steps': []}
+JLOCK = threading.Lock()
+# 用户在微信里点「发送文件」→ 远端弹选择框 → 这里置 pending，网页侧据此弹本机资源管理器
+PICK = {'pending': False, 'ts': 0.0, 'sending': False}
+# 下行文件桥：微信收到的文件会落在 <data>/xwechat_files/<wxid>/msg/file/<YYYY-MM>/
+# 侧车把它们排进交接队列，客户端每 2 秒拉 /api/handoff 下载到本机「下载\微信助手」
+HOFF = {'queue': [], 'seen': {}, 'uploads': {}, 'seq': 0}
+HLOCK = threading.Lock()
+HOFF_START = time.time()
+HOFF_MAX_MB = int(os.environ.get('WX_HANDOFF_MAX_MB', '512'))
+HOFF_SKIP_EXT = ('.db', '.material', '.tmp', '.part', '.download', '.crdownload')
+HOFF_MODE = ''   # '' 未探测 / 'host' 宿主直读 / 'ctr' 借 docker exec
+# v5.4.7：接管远端微信「另存为…」对话框 —— 自动改存到中转 outbox，再由本机客户端弹
+# 「另存为」让用户选本机位置（资源管理器）。这样微信右键「另存为」就能落到本机。
+SAVE = {'pending': [], 'seen': {}, 'dir': '/config/relay/outbox', 'on': True,
+        'last': None, 'busy': False, 'drag': False}
+SAVE_LOCK = threading.Lock()
+
+
+
+def log(msg):
+    line = time.strftime('[%Y-%m-%d %H:%M:%S] ') + str(msg)
+    try:
+        with open(LOGF, 'a') as f:
+            f.write(line + chr(10))
+    except Exception:
+        pass
+
+
+def set_job(stage=None, pct=None, msg=None, ok=None, name=None, step=None):
+    with JLOCK:
+        if stage is not None:
+            JOB['stage'] = stage
+        if pct is not None:
+            JOB['pct'] = int(pct)
+        if msg is not None:
+            JOB['msg'] = msg
+        if ok is not None:
+            JOB['ok'] = ok
+        if name is not None:
+            JOB['name'] = name
+        if step:
+            JOB['steps'].append(step)
+            JOB['steps'] = JOB['steps'][-40:]
+        JOB['ts'] = int(time.time())
+        cur = (JOB["stage"], JOB["pct"], JOB["msg"])
+    log(job_line(cur))
+
+
+def job_line(cur):
+    return "job " + str(cur[0]) + " " + str(cur[1]) + "% " + str(cur[2])
+
+
+def job_dict():
+    with JLOCK:
+        return dict(JOB)
+
+
+def hoff_note_upload(name, size):
+    """记下本机发出去的文件：自己发的文件也会落进 msg/file，别把它当成『收到』再推回来"""
+    try:
+        with HLOCK:
+            HOFF['uploads'][name] = (time.time(), int(size or 0))
+            if len(HOFF['uploads']) > 200:
+                ks = sorted(HOFF['uploads'], key=lambda k: HOFF['uploads'][k][0])
+                for k in ks[:100]:
+                    HOFF['uploads'].pop(k, None)
+    except Exception:
+        pass
+
+
+def _hoff_is_echo(name, size):
+    with HLOCK:
+        hit = HOFF['uploads'].get(name)
+    if not hit:
+        return False
+    ts, sz = hit
+    return (time.time() - ts) < 1800 and (not sz or not size or sz == size)
+
+
+def _hoff_direct_list():
+    """宿主直接读 /config 卷（侧车以 root 跑时可读）"""
+    root = os.path.join(DATA, 'xwechat_files')
+    out = []
+    for acct in os.listdir(root):
+        base = os.path.join(root, acct, 'msg', 'file')
+        if not os.path.isdir(base):
+            continue
+        for month in os.listdir(base):
+            mdir = os.path.join(base, month)
+            if not os.path.isdir(mdir):
+                continue
+            for nm in os.listdir(mdir):
+                fp = os.path.join(mdir, nm)
+                try:
+                    sst = os.stat(fp)
+                except Exception:
+                    continue
+                if os.path.isfile(fp):
+                    out.append((fp, nm, sst.st_size, sst.st_mtime))
+    return out
+
+
+def _hoff_exec_list():
+    """微信数据目录是 0700 ubuntu:ubuntu，宿主非 root 读不到 → 借容器 root 列"""
+    cmd = ('find /config/xwechat_files -mindepth 5 -maxdepth 5 -type f -path "*/msg/file/*/*" '
+           '-printf "%T@|%s|%p\\n" 2>/dev/null')
+    try:
+        p = subprocess.run(['docker', 'exec', CONTAINER, 'bash', '-lc', cmd], capture_output=True, text=True, timeout=30)
+    except Exception as ex:
+        log('handoff: exec list failed ' + repr(ex))
+        return []
+    out = []
+    for line in (p.stdout or '').splitlines():
+        f = line.split('|')
+        if len(f) < 3:
+            continue
+        try:
+            mt = float(f[0]); sz = int(f[1])
+        except Exception:
+            continue
+        path = '|'.join(f[2:])
+        out.append((path, os.path.basename(path), sz, mt))
+    return out
+
+
+def hoff_scan():
+    global HOFF_MODE
+    now = time.time()
+    if HOFF_MODE == 'ctr':
+        cands = _hoff_exec_list()
+    else:
+        try:
+            cands = _hoff_direct_list()
+            HOFF_MODE = 'host'
+        except Exception as ex:
+            if HOFF_MODE != 'ctr':
+                log('handoff: 宿主读不到微信数据目录（' + repr(ex) + '），改用 docker exec 扫描')
+            HOFF_MODE = 'ctr'
+            cands = _hoff_exec_list()
+    added = []
+    queued = []
+    for fp, nm, size, mt in cands:
+        if size <= 0:
+            continue
+        low = nm.lower()
+        if low.endswith(HOFF_SKIP_EXT) or low.endswith('-wal') or low.endswith('-shm'):
+            continue
+        if size > HOFF_MAX_MB * 1024 * 1024:
+            continue
+        with HLOCK:
+            prev = HOFF['seen'].get(fp)
+            if prev is not None and prev[0] == size and prev[1] == int(mt):
+                continue
+            HOFF['seen'][fp] = (size, int(mt))
+        if mt < HOFF_START - 60:      # 侧车启动前就躺着的旧文件不推
+            continue
+        if now - mt < 1.5:             # 可能还在写
+            continue
+        if _hoff_is_echo(nm, size):
+            continue
+        with HLOCK:
+            HOFF['queue'] = [q for q in HOFF['queue'] if q.get('path') != fp]   # 同一文件改过就只留最新一条
+            HOFF['seq'] += 1
+            HOFF['queue'].append({'id': str(HOFF['seq']), 'name': nm, 'size': size, 'ts': int(mt), 'path': fp, 'src': HOFF_MODE})
+            HOFF['queue'] = HOFF['queue'][-200:]
+        added.append(nm)
+        queued.append((host_to_ctr(fp), nm, size))
+    if added:
+        log('handoff: queued ' + ', '.join(added[:8]))
+    for cp, nm, sz in queued:
+        if sz > HOFF_ASYNC_MB * 1024 * 1024:
+            # P3-5：大文件的中转复制丢 daemon 线程，避免单次 cp 拖住 handoff 扫描；
+            # 小文件仍同步完成，保持 transfers/handoff 行为的可预期性。
+            threading.Thread(target=_hoff_relay_copy, args=(cp, nm, sz), daemon=True).start()
+        else:
+            _hoff_relay_copy(cp, nm, sz)
+
+
+def _hoff_relay_copy(cp, nm, sz):
+    try:
+        relay_ingest(cp, nm, kind='in', size=sz, src='wechat', path=cp)
+    except Exception as ex:
+        log('handoff: relay copy failed ' + nm + ': ' + repr(ex))
+
+
+def hoff_read(it):
+    if it.get('src') == 'ctr':
+        p = subprocess.run(['docker', 'exec', CONTAINER, 'cat', it['path']], capture_output=True, timeout=180)
+        if p.returncode != 0:
+            raise IOError('docker exec cat failed: ' + (p.stderr or b'').decode('utf-8', 'replace')[:200])
+        return p.stdout or b''
+    with open(it['path'], 'rb') as f:
+        return f.read()
+
+
+def hoff_items():
+    with HLOCK:
+        return [dict((k, v) for k, v in it.items() if k not in ('path', 'src')) for it in HOFF['queue']]
+
+
+def hoff_peek(iid):
+    with HLOCK:
+        for it in HOFF['queue']:
+            if str(it['id']) == str(iid):
+                return it
+    return None
+
+
+def hoff_drop(iid):
+    with HLOCK:
+        HOFF['queue'] = [it for it in HOFF['queue'] if str(it['id']) != str(iid)]
+
+
+def hoff_loop():
+    while True:
+        try:
+            hoff_scan()
+        except Exception as ex:
+            log('handoff scan failed: ' + repr(ex))
+        time.sleep(3)
+
+
+def api_get(path, timeout=20):
+    req = urllib.request.Request(API + path)
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read().decode('utf-8'))
+
+
+def api_post(path, payload, timeout=90):
+    body = json.dumps(payload).encode('utf-8')
+    req = urllib.request.Request(API + path, data=body, headers={'Content-Type': 'application/json'})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read().decode('utf-8'))
+
+
+def sh(cmd, timeout=60):
+    full = ['docker', 'exec', CONTAINER, 'bash', '-lc', 'export DISPLAY=' + DISPLAY + '; ' + cmd]
+    try:
+        p = subprocess.run(full, capture_output=True, text=True, timeout=timeout)
+    except Exception as ex:
+        return 1, '', 'exec failed: ' + repr(ex)
+    return p.returncode, (p.stdout or ''), (p.stderr or '')
+
+
+def wx_win():
+    # 用 xdotool 取窗口与几何，不用 wmctrl（dock 被隐藏后 wmctrl -lG 会 segfault）
+    rc, out, err = sh('for w in $(xdotool search --class wechat 2>/dev/null; xdotool search --class WeChat 2>/dev/null); do '
+                      'nm=$(xdotool getwindowname "$w" 2>/dev/null); '
+                      'eval $(xdotool getwindowgeometry --shell "$w" 2>/dev/null) || continue; '
+                      'printf "%s|%s|%s|%s|%s|%s\n" "$w" "$X" "$Y" "$WIDTH" "$HEIGHT" "$nm"; done', timeout=30)
+    if rc != 0:
+        return None
+    best = None
+    for line in (out or '').splitlines():
+        f = line.split('|')
+        if len(f) < 6:
+            continue
+        try:
+            wid = int(f[0]); x = int(f[1]); y = int(f[2]); ww = int(f[3]); hh = int(f[4])
+        except Exception:
+            continue
+        title = '|'.join(f[5:])
+        if ww < 200 or hh < 200:
+            continue
+        if (chr(24494) + chr(20449) not in title) and ('WeChat' not in title):
+            continue
+        area = ww * hh
+        if best is None or area > best[0]:
+            best = (area, '0x%08x' % wid, x, y, ww, hh, title, wid)
+    return best
+
+
+def pelorus_windows():
+    try:
+        return api_get('/api/pelorus/desktop').get('windows') or []
+    except Exception:
+        return []
+
+
+def pelorus_main():
+    best = None
+    for w in pelorus_windows():
+        aid = (w.get('app_id') or '').lower()
+        t = w.get('title') or ''
+        if aid == 'wechat' or t.startswith('微信') or t == 'WeChat':
+            r = w.get('rect') or [0, 0, 0, 0]
+            a = int(r[2]) * int(r[3])
+            if best is None or a > best[0]:
+                best = (a, w.get('id'))
+    return best[1] if best else None
+
+
+def look(wid):
+    if not wid:
+        return ''
+    try:
+        r = api_post('/api/pelorus/tool', {'name': 'look', 'arguments': {'window': wid}}, timeout=40)
+    except Exception as ex:
+        log('look failed: ' + repr(ex))
+        return ''
+    return r.get('text') or ''
+
+
+def dialog_ids():
+    out = []
+    for w in pelorus_windows():
+        t = w.get('title') or ''
+        if ('选择文件' in t) or t.startswith('打开') or ('Select' in t):
+            out.append((w.get('id'), t))
+    return out
+
+
+# ---------------- v5.4.7：远端「另存为…」接管 ----------------
+SAVE_TITLE_KEYS = (chr(21478) + chr(23384) + chr(20026), 'Save As', 'Save as', 'Save Image', chr(20445) + chr(23384))
+
+
+def save_dialog_ids():
+    """当前打开的「另存为/保存」对话框（微信自己的，Qt 自绘无子窗口）。"""
+    out = []
+    for w in pelorus_windows():
+        t = w.get('title') or ''
+        aid = (w.get('app_id') or '').lower()
+        if aid and aid not in ('wechat', 'wxwork'):
+            continue
+        for k in SAVE_TITLE_KEYS:
+            if k in t:
+                out.append((w.get('id'), t))
+                break
+    return out
+
+
+def save_ls():
+    rc, out, err = sh('ls -1 ' + SAVE['dir'] + ' 2>/dev/null', timeout=20)
+    return [x.strip() for x in (out or '').splitlines() if x.strip()]
+
+
+def save_sz(name):
+    rc, out, err = sh('stat -c %s ' + SAVE['dir'] + '/' + name + ' 2>/dev/null', timeout=20)
+    try:
+        return int((out or '0').strip() or 0)
+    except Exception:
+        return 0
+
+
+SAVE_REF_RE = re.compile(r'^\s*\[([eE][0-9]+)\]\s*(.*)$')
+
+
+def save_look_refs(txt):
+    """把 look() 的文本解析成 [(ref, 描述)]。"""
+    out = []
+    for line in (txt or '').splitlines():
+        m = SAVE_REF_RE.match(line)
+        if m:
+            out.append((m.group(1), (m.group(2) or '').strip()))
+    return out
+
+
+def save_pick_field(refs):
+    """文件名输入框。真实结构：`[e132] text "文件名称：" ="/config/Desktop/单位-WB4.url" [focused]`"""
+    cand = []
+    for ref, desc in refs:
+        if not re.search(r'(entry|text field|text box|edit|text)', desc, re.I):
+            continue
+        score = 0
+        if re.search(r'(文件名称|文件名|Name|名称)', desc):
+            score += 10
+        if '="' in desc:
+            score += 5
+        if re.search(r'(entry|edit|text field|text box)', desc, re.I):
+            score += 3
+        if score >= 5:
+            cand.append((score, ref, desc))
+    cand.sort(key=lambda x: -x[0])
+    return (cand[0][1], cand[0][2]) if cand else None
+
+
+def save_suggest_name(desc):
+    """从输入框描述里抠当前文件名（优先 =\"xxx\"）。"""
+    m = re.search(r'=\s*"([^"]*)"', desc or '')
+    if not m:
+        m = re.search(r'"([^"]+)"', desc or '')
+    if not m:
+        return ''
+    n = (m.group(1) or '').strip()
+    if not n or n in ('文件名称：', 'File name', 'Name'):
+        return ''
+    return clean_name(n)
+
+
+def save_pick_button(refs):
+    """「保存」按钮（排除「另存为」）。"""
+    for ref, desc in refs:
+        if not re.search(r'button|按钮', desc, re.I):
+            continue
+        if '取消' in desc or 'Cancel' in desc:
+            continue
+        if re.search(r'(保存|Save)', desc) and not re.search(r'(另存|Save As|Save as)', desc):
+            return (ref, desc)
+    return None
+
+
+def save_pick_confirm(refs):
+    """覆盖确认框的「是/确定/替换」。"""
+    for ref, desc in refs:
+        if not re.search(r'button|按钮', desc, re.I):
+            continue
+        if re.search(r'(是|确定|替换|Yes|OK|Replace)', desc):
+            return (ref, desc)
+    return None
+
+
+ATSPI_PY = r'''#!/usr/bin/env python3
+import os, sys, json
+os.environ.setdefault('DISPLAY', ':20')
+import gi
+gi.require_version('Atspi', '2.0')
+from gi.repository import Atspi
+Atspi.init()
+d = Atspi.get_desktop(0)
+out = {'ok': True, 'apps': [], 'items': []}
+
+def ext(node):
+    try:
+        c = node.get_component()
+        if c is None:
+            return None
+        r = c.get_extents(Atspi.CoordType.SCREEN)
+        if r.width <= 0 or r.height <= 0:
+            return None
+        return [int(r.x), int(r.y), int(r.width), int(r.height)]
+    except Exception:
+        return None
+
+def walk(node, depth, acc):
+    try:
+        role = node.get_role_name()
+    except Exception:
+        role = '?'
+    try:
+        name = node.get_name() or ''
+    except Exception:
+        name = ''
+    e = ext(node)
+    if e and name and (depth >= 3 or role in ('menu item', 'popup menu')):
+        acc.append({'role': role, 'name': name[:200], 'rect': e})
+    if depth > 24:
+        return
+    try:
+        n = node.get_child_count()
+    except Exception:
+        n = 0
+    for i in range(min(n, 400)):
+        try:
+            ch = node.get_child_at_index(i)
+        except Exception:
+            continue
+        if ch is not None:
+            walk(ch, depth + 1, acc)
+
+for i in range(d.get_child_count()):
+    app = d.get_child_at_index(i)
+    if app is None:
+        continue
+    try:
+        an = app.get_name() or ''
+    except Exception:
+        an = ''
+    out['apps'].append(an)
+    if 'wechat' not in an.lower():
+        continue
+    acc = []
+    walk(app, 0, acc)
+    out['items'] = acc
+print(json.dumps(out, ensure_ascii=False))
+'''
+
+
+# ---------------- v5.4.9：文件气泡坐标 + 消息文件下载（PC 客户端做真拖出） ----------------
+BUBBLE_CACHE = {'ts': 0.0, 'data': None}
+BUBBLE_LOCK = threading.Lock()
+BUBBLE_HOT = {'until': 0.0}   # 被请求后的 20s 内后台持续刷新，保证拖拽时命中缓存
+
+
+def atspi_installed():
+    """容器内脚本必须与当前 ATSPI_PY 完全一致；升级后自动重装（否则菜单项永远读不到）。"""
+    want = hashlib.md5(ATSPI_PY.rstrip().encode('utf-8')).hexdigest()
+    rc, out, err = sh('md5sum /tmp/atspi_bubbles.py 2>/dev/null', timeout=20)
+    got = ((out or '').strip().split(' ') or [''])[0]
+    if got == want:
+        return True
+    log('bubbles: atspi script stale (' + str(got) + ' != ' + want + ') -> reinstall')
+    return False
+
+
+def atspi_install():
+    tmp = '/tmp/wx_atspi_py.tmp'
+    try:
+        with open(tmp, 'w') as f:
+            f.write(ATSPI_PY.rstrip())
+        subprocess.run(['docker', 'cp', tmp, CONTAINER + ':/tmp/atspi_bubbles.py'], capture_output=True, text=True, timeout=60)
+        log('bubbles: atspi script installed')
+    except Exception as ex:
+        log('bubbles: install failed ' + repr(ex))
+
+
+def bubbles_list(maxage=1.2, force=False):
+    BUBBLE_HOT['until'] = time.time() + 8.0
+    with BUBBLE_LOCK:
+        if force:
+            maxage = 0.0
+        now = time.time()
+        if BUBBLE_CACHE['data'] is not None and (now - BUBBLE_CACHE['ts']) < maxage:
+            return BUBBLE_CACHE['data']
+    scr = [0, 0]
+    try:
+        outs = (api_get('/api/pelorus/desktop') or {}).get('outputs') or []
+        if outs:
+            r = outs[0].get('rect') or [0, 0, 0, 0]
+            scr = [int(r[2]), int(r[3])]
+    except Exception:
+        pass
+    if not atspi_installed():
+        atspi_install()
+    cmd = ('export AT_SPI_BUS_ADDRESS="unix:path=$(ls /tmp/runtime-*/at-spi/bus_* 2>/dev/null | head -1 | sed s#^##)"; '
+           'python3 /tmp/atspi_bubbles.py 2>/dev/null')
+    rc, out, err = sh(cmd, timeout=40)
+    items = []
+    try:
+        j = json.loads((out or '').strip().splitlines()[-1])
+    except Exception:
+        j = {}
+        log('bubbles: bad json rc=' + str(rc) + ' err=' + str(err)[:200])
+    FILE_PREFIX = chr(25991) + chr(20214) + chr(10)
+    MEDIA = {chr(22270) + chr(29255): 'image', chr(35270) + chr(39057): 'video'}
+    menus = []
+    for it in (j.get('items') or []):
+        nm = (it.get('name') or '')
+        role = (it.get('role') or '')
+        r = it.get('rect') or [0, 0, 0, 0]
+        if role in ('menu item', 'popup menu'):
+            menus.append({'role': role, 'name': nm, 'x': r[0], 'y': r[1], 'w': r[2], 'h': r[3]})
+            continue
+        if len(r) < 4 or r[0] < 290 or r[1] < 70:
+            continue
+        if nm.startswith(FILE_PREFIX):
+            parts = [x for x in nm.split(chr(10)) if x.strip()]
+            fname = parts[1] if len(parts) > 1 else ''
+            szs = parts[2] if len(parts) > 2 else ''
+            if not fname:
+                continue
+            items.append({'kind': 'file', 'name': fname, 'size': szs, 'x': r[0], 'y': r[1], 'w': r[2], 'h': r[3]})
+            continue
+        k = MEDIA.get(nm.strip())
+        if k:
+            items.append({'kind': k, 'name': nm.strip(), 'size': '', 'x': r[0], 'y': r[1], 'w': r[2], 'h': r[3]})
+    data = {'ok': True, 'screen': scr, 'items': items, 'menus': menus, 'ts': int(time.time())}
+    _its = j.get('items') or []
+    data['dbg'] = {'rc': rc, 'len': len(out or ''), 'err': (err or '')[:120], 'nraw': len(_its), 'apps': j.get('apps'),
+                  'roles': sorted(set([(i.get('role') or '') for i in _its])),
+                  'sample': [((i.get('role') or '') + '|' + (i.get('name') or '')[:18] + '|' + str(i.get('rect'))) for i in _its[:12]]}
+    with BUBBLE_LOCK:
+        BUBBLE_CACHE['data'] = data
+        BUBBLE_CACHE['ts'] = time.time()
+    return data
+
+
+def bubbles_bg():
+    """拖拽对延迟敏感：被请求过的 20s 内每 2.2s 重扫一次，让 /api/bubbles 命中缓存。"""
+    while True:
+        time.sleep(3.0)
+        try:
+            if time.time() < BUBBLE_HOT['until']:
+                bubbles_list(force=True)
+        except Exception as ex:
+            log('bubbles_bg: ' + repr(ex)[:160])
+
+
+def bubble_menus(force=True):
+    """当前弹出的右键菜单项（role=menu item），供「另存为」定位。"""
+    d = bubbles_list(force=force)
+    return [m for m in (d.get('menus') or []) if m.get('role') == 'menu item' and m.get('name')]
+
+
+SAVE_MENU_KEYS = (chr(21478) + chr(23384) + chr(20026), 'Save As', 'Save Image', chr(20445) + chr(23384))
+
+
+# ---- v5.5.0：快速菜单读取（只找 popup menu，约 130ms；全树扫描要 1.7s）----
+ATSPI_MENU_PY = r'''#!/usr/bin/env python3
+import os, sys, json
+os.environ.setdefault('DISPLAY', ':20')
+import gi
+gi.require_version('Atspi', '2.0')
+from gi.repository import Atspi
+Atspi.init()
+d = Atspi.get_desktop(0)
+out = {'ok': True, 'items': []}
+
+def ext(node):
+    try:
+        c = node.get_component()
+        if c is None:
+            return None
+        r = c.get_extents(Atspi.CoordType.SCREEN)
+        if r.width <= 0 or r.height <= 0:
+            return None
+        return [int(r.x), int(r.y), int(r.width), int(r.height)]
+    except Exception:
+        return None
+
+def kids(node, n=200):
+    try:
+        c = node.get_child_count()
+    except Exception:
+        return []
+    r = []
+    for i in range(min(c, n)):
+        try:
+            ch = node.get_child_at_index(i)
+        except Exception:
+            ch = None
+        if ch is not None:
+            r.append(ch)
+    return r
+
+for app in kids(d, 50):
+    try:
+        an = (app.get_name() or '').lower()
+    except Exception:
+        an = ''
+    if 'wechat' not in an:
+        continue
+    for fr in kids(app, 400):
+        try:
+            role = fr.get_role_name()
+        except Exception:
+            role = ''
+        if role != 'popup menu':
+            continue
+        for it in kids(fr, 100):
+            try:
+                r2 = it.get_role_name()
+                nm = it.get_name() or ''
+            except Exception:
+                continue
+            e = ext(it)
+            if e is None:
+                continue
+            out['items'].append({'role': r2, 'name': nm, 'rect': e})
+print(json.dumps(out, ensure_ascii=False))'''
+
+
+def atspi_menu_ready():
+    want = hashlib.md5(ATSPI_MENU_PY.rstrip().encode('utf-8')).hexdigest()
+    rc, out, err = sh('md5sum /tmp/atspi_menu.py 2>/dev/null', timeout=20)
+    got = ((out or '').strip().split(' ') or [''])[0]
+    return got == want
+
+
+def atspi_menu_install():
+    tmp = '/tmp/wx_atspi_menu.tmp'
+    try:
+        with open(tmp, 'w') as f:
+            f.write(ATSPI_MENU_PY.rstrip())
+        subprocess.run(['docker', 'cp', tmp, CONTAINER + ':/tmp/atspi_menu.py'], capture_output=True, text=True, timeout=60)
+        log('menu: atspi menu script installed')
+    except Exception as ex:
+        log('menu: install failed ' + repr(ex))
+
+
+def menu_items():
+    """当前右键菜单项（role=menu item），快速通道。"""
+    if not atspi_menu_ready():
+        atspi_menu_install()
+    cmd = ('export AT_SPI_BUS_ADDRESS="unix:path=$(ls /tmp/runtime-*/at-spi/bus_* 2>/dev/null | head -1)"; '
+           'python3 /tmp/atspi_menu.py 2>/dev/null')
+    rc, out, err = sh(cmd, timeout=25)
+    try:
+        j = json.loads((out or '').strip().splitlines()[-1])
+    except Exception:
+        return []
+    return [it for it in (j.get('items') or []) if it.get('role') == 'menu item' and (it.get('name') or '')]
+
+MENUCLICK_PY = r'''
+import subprocess, sys, time, json, os, re
+x = int(sys.argv[1]); y = int(sys.argv[2])
+MAIN = sys.argv[3] if len(sys.argv) > 3 else ''
+def out(c):
+    r = subprocess.run(['bash', '-lc', 'export DISPLAY=:20; ' + c], capture_output=True, text=True)
+    return (r.stdout or '') + (r.stderr or '')
+def sh(c):
+    subprocess.run(['bash', '-lc', 'export DISPLAY=:20; ' + c], check=False)
+def active():
+    try:
+        return out('xprop -root _NET_ACTIVE_WINDOW').strip().split('#')[-1].strip()
+    except Exception:
+        return ''
+def grab(p, W, H):
+    try:
+        os.remove(p)
+    except Exception:
+        pass
+    subprocess.run(['ffmpeg', '-loglevel', 'error', '-y', '-f', 'x11grab',
+                    '-video_size', '%dx%d' % (W, H), '-i', ':20', '-frames:v', '1',
+                    '-pix_fmt', 'gray', '-f', 'rawvideo', p], check=False)
+    try:
+        d = open(p, 'rb').read()
+    except Exception:
+        return b''
+    return d if len(d) == W * H else b''
+def probe_size():
+    W = H = 0
+    try:
+        m = re.search(r'current (\d+) x (\d+)', out('xrandr --current'))
+        if m:
+            W, H = int(m.group(1)), int(m.group(2))
+    except Exception:
+        W = H = 0
+    cands = [(W, H)] if W and H else []
+    cands += [(1088, 592), (1110, 600), (1110, 592), (1110, 634), (1112, 600), (1144, 600), (1112, 634)]
+    for (Wt, Ht) in cands:
+        if Wt <= 0 or Ht <= 0:
+            continue
+        d = grab('/tmp/mc_sz.raw', Wt, Ht)
+        if d:
+            return Wt, Ht
+    return W or 1110, H or 600
+def dif(a, b):
+    n = 0
+    lim = min(len(a), len(b))
+    for i in range(0, lim, 3):
+        if abs(b[i] - a[i]) > 24:
+            n += 1
+    return n
+W, H = probe_size()
+sh('xdotool key --clearmodifiers Escape'); time.sleep(0.4)
+if MAIN and active() != MAIN:
+    sh('wmctrl -i -a ' + MAIN); time.sleep(0.35)
+sh('xdotool mousemove %d %d; sleep 0.3' % (x, y))
+base = grab('/tmp/mc_b.raw', W, H)
+res = {'ok': False, 'tries': 0, 'changed': 0, 'size': [W, H]}
+for i in range(6):
+    sh('xdotool click 3'); time.sleep(0.5)
+    cur = grab('/tmp/mc_c.raw', W, H)
+    n = dif(base, cur)
+    res['tries'] = i + 1; res['changed'] = n
+    if n > 300:
+        res['ok'] = True
+        break
+    base = cur
+print(json.dumps(res))
+'''
+
+
+SWEEP_PY = r'''
+import json, subprocess
+
+def run(c):
+    try:
+        p = subprocess.run(['bash', '-lc', c], capture_output=True, text=True, timeout=20)
+        return p.stdout or ''
+    except Exception:
+        return ''
+
+def num(lines, key):
+    for l in lines:
+        if l.startswith(key + '='):
+            try:
+                return int(l.split('=', 1)[1])
+            except Exception:
+                return 0
+    return 0
+
+res = {'ok': True, 'px': None, 'py': None, 'cands': []}
+try:
+    ids = [l for l in run('xdotool search --onlyvisible --class wechat 2>/dev/null').split() if l.strip().isdigit()]
+    if ids:
+        loc = run('xdotool getmouselocation --shell').splitlines()
+        res['px'] = num(loc, 'X')
+        res['py'] = num(loc, 'Y')
+        for wid in ids:
+            g = run('xdotool getwindowgeometry --shell ' + wid).splitlines()
+            X = num(g, 'X'); Y = num(g, 'Y'); W = num(g, 'WIDTH'); H = num(g, 'HEIGHT')
+            if W >= 700 and H >= 400:
+                continue
+            if W < 40 or H < 25:
+                continue
+            inside = (X - 6) <= res['px'] <= (X + W + 6) and (Y - 6) <= res['py'] <= (Y + H + 6)
+            res['cands'].append({'id': wid, 'rect': [X, Y, W, H], 'inside': inside})
+except Exception as ex:
+    res['ok'] = False
+    res['err'] = repr(ex)
+print(json.dumps(res))
+'''
+
+
+def sweep_ready():
+    """容器内清扫脚本是否与源码一致。"""
+    try:
+        want = hashlib.md5(SWEEP_PY.lstrip().encode('utf-8')).hexdigest()
+        rc, out, err = sh('md5sum /tmp/wx_sweeper.py 2>/dev/null | cut -d" " -f1', timeout=20)
+        have = (out or '').strip().splitlines()[-1].strip() if (out or '').strip() else ''
+        if have and have == want:
+            return True
+        log('sweeper: script stale (' + have + ' != ' + want + ') -> reinstall')
+    except Exception as ex:
+        log('sweeper: ready check failed ' + repr(ex))
+    return False
+
+
+def sweep_install():
+    try:
+        tmp = '/tmp/wx_sweeper_tmp.py'
+        with open(tmp, 'w') as f:
+            f.write(SWEEP_PY.lstrip())
+        subprocess.run(['docker', 'cp', tmp, CONTAINER + ':/tmp/wx_sweeper.py'], capture_output=True, text=True, timeout=60)
+        log('sweeper: script installed')
+    except Exception as ex:
+        log('sweeper: install failed ' + repr(ex))
+
+
+SWEEP_SEEN = {}
+SWEEP_STATS = {'ticks': 0, 'last': 0.0, 'err': ''}
+
+
+def sweep_once():
+    if not sweep_ready():
+        sweep_install()
+    rc, out, err = sh('python3 /tmp/wx_sweeper.py', timeout=40)
+    for line in reversed((out or '').strip().splitlines()):
+        line = line.strip()
+        if line.startswith('{'):
+            try:
+                return json.loads(line)
+            except Exception:
+                break
+    return {'ok': False, 'err': (err or out or '')[-160:]}
+
+
+def sweep_loop():
+    """每 1.5s 扫一次微信遗留的 UTILITY 小窗：鼠标不在其上且连续 2 次仍挂着就 unmap（表现为『搜索框残影』）。"""
+    log('sweeper: loop start')
+    while True:
+        try:
+            d = sweep_once()
+            now = time.time()
+            SWEEP_STATS['ticks'] += 1
+            SWEEP_STATS['last'] = now
+            if not d.get('ok'):
+                SWEEP_STATS['err'] = str(d.get('err'))
+            cands = d.get('cands') or []
+            ids = set(c['id'] for c in cands)
+            for k in list(SWEEP_SEEN):
+                if k not in ids:
+                    SWEEP_SEEN.pop(k, None)
+            acted = []
+            for c in cands:
+                if c.get('inside'):
+                    SWEEP_SEEN.pop(c['id'], None)
+                    continue
+                t0 = SWEEP_SEEN.get(c['id'])
+                if t0 is None:
+                    SWEEP_SEEN[c['id']] = now
+                    continue
+                if now - t0 < 2.0:
+                    continue
+                sh('xdotool windowunmap ' + c['id'], timeout=20)
+                acted.append(c)
+                SWEEP_SEEN.pop(c['id'], None)
+            if acted:
+                log('sweeper: unmapped ' + json.dumps(acted, ensure_ascii=False))
+        except Exception as ex:
+            log('sweeper: err ' + repr(ex))
+        time.sleep(1.5)
+
+
+def menuclick_ready():
+    try:
+        want = hashlib.md5(MENUCLICK_PY.lstrip().encode('utf-8')).hexdigest()
+        rc, out, err = sh('md5sum /tmp/wx_menuclick.py 2>/dev/null | cut -d" " -f1', timeout=20)
+        have = (out or '').strip().splitlines()[-1].strip() if (out or '').strip() else ''
+        if have and have == want:
+            return True
+        log('menuclick: script stale (' + have + ' != ' + want + ') -> reinstall')
+    except Exception as ex:
+        log('menuclick: ready check failed ' + repr(ex))
+    return False
+
+
+def menuclick_install():
+    try:
+        tmp = '/tmp/wx_menuclick_tmp.py'
+        with open(tmp, 'w') as f:
+            f.write(MENUCLICK_PY.lstrip())
+        subprocess.run(['docker', 'cp', tmp, CONTAINER + ':/tmp/wx_menuclick.py'], capture_output=True, text=True, timeout=60)
+        log('menuclick: script installed')
+    except Exception as ex:
+        log('menuclick: install failed ' + repr(ex))
+
+
+def menuclick(x, y, main_id=''):
+    """在容器的 X 里右键 (x,y) 直到画面真有变化（像素差分），返回 {ok,tries,changed}。"""
+    if not menuclick_ready():
+        menuclick_install()
+    cmd = 'python3 /tmp/wx_menuclick.py %d %d %s' % (int(x), int(y), main_id or '')
+    rc, out, err = sh(cmd, timeout=120)
+    last = (out or '').strip().splitlines()
+    for line in reversed(last):
+        line = line.strip()
+        if line.startswith('{'):
+            try:
+                return json.loads(line)
+            except Exception:
+                break
+    return {'ok': False, 'tries': 0, 'changed': 0, 'err': (err or out or '')[-160:]}
+
+
+def wx_main_xid():
+    """微信主窗的 X11 id（_NET_CLIENT_LIST 里面积最大的那个）。"""
+    try:
+        rc, out, err = sh('xprop -root _NET_CLIENT_LIST', timeout=20)
+        ids = re.findall(r'0x[0-9a-fA-F]+', out or '')
+        best, best_area = '', 0
+        for wid in ids:
+            rc2, o2, e2 = sh('xwininfo -id ' + wid + ' 2>/dev/null', timeout=20)
+            m = re.search(r'Width:\s*(\d+)', o2 or '')
+            n = re.search(r'Height:\s*(\d+)', o2 or '')
+            if not (m and n):
+                continue
+            area = int(m.group(1)) * int(n.group(1))
+            if area > best_area:
+                best_area, best = area, wid
+        return best
+    except Exception as ex:
+        log('wx_main_xid failed ' + repr(ex))
+        return ''
+
+
+def menu_probe(x, y, tries=2):
+    """右键 (x,y) 并读出菜单项：先像素差分确认菜单真的弹出，再读 a11y（有延迟，多轮）。"""
+    for k in range(tries):
+        r = menuclick(x, y, wx_main_xid())
+        log('menu_probe: click ' + str(r)[:160])
+        if not r.get('ok'):
+            continue
+        for j in range(8):
+            its = menu_items()
+            if its:
+                return its
+            time.sleep(0.2)
+        sh('xdotool key --clearmodifiers Escape', timeout=15)
+        time.sleep(0.3)
+    return []
+
+
+MEDIA_SPAN_PY = r'''
+import subprocess, sys, os, re
+from collections import Counter
+x, y, w, h = [int(v) for v in sys.argv[1:5]]
+
+def grab(W, H):
+    p = '/tmp/span.raw'
+    try:
+        os.remove(p)
+    except Exception:
+        pass
+    subprocess.run(['ffmpeg', '-loglevel', 'error', '-y', '-f', 'x11grab',
+                    '-video_size', '%dx%d' % (W, H), '-i', ':20', '-frames:v', '1',
+                    '-pix_fmt', 'gray', '-f', 'rawvideo', p], check=False)
+    try:
+        d = open(p, 'rb').read()
+    except Exception:
+        return b''
+    return d if len(d) == W * H else b''
+
+d = b''
+W = H = 0
+try:
+    _r = subprocess.run(['bash', '-lc', 'export DISPLAY=:20; xrandr --current'], capture_output=True, text=True)
+    _m = re.search(r'current (\d+) x (\d+)', (_r.stdout or ''))
+    if _m:
+        W, H = int(_m.group(1)), int(_m.group(2))
+except Exception:
+    W = H = 0
+cands = [(W, H)] if W and H else []
+cands += [(1088, 592), (1110, 600), (1110, 592), (1110, 634), (1112, 600), (1144, 600), (1112, 634)]
+for (Wt, Ht) in cands:
+    if Wt <= 0 or Ht <= 0:
+        continue
+    dd = grab(Wt, Ht)
+    if dd:
+        d, W, H = dd, Wt, Ht
+        break
+if not d:
+    print('ERR')
+    sys.exit(0)
+y0 = max(0, y); y1 = min(H, y + h)
+x0 = max(0, x); x1 = min(W, x + w)
+cnt = Counter()
+for yy in range(y0, y1):
+    row = d[yy * W:(yy + 1) * W]
+    for xx in range(x0, x1, 2):
+        cnt[row[xx]] += 1
+if not cnt:
+    print('NONE')
+    sys.exit(0)
+bg = cnt.most_common(1)[0][0]
+mask_cols = []
+for xx in range(x0, x1):
+    n = 0
+    for yy in range(y0, y1):
+        if abs(d[yy * W + xx] - bg) > 18:
+            n += 1
+    mask_cols.append((xx, n))
+runs = []
+cur = None
+for xx, n in mask_cols:
+    if n >= 3:
+        cur = [xx, xx] if cur is None else [cur[0], xx]
+    else:
+        if cur and cur[1] - cur[0] >= 20:
+            runs.append(tuple(cur))
+        cur = None
+if cur and cur[1] - cur[0] >= 20:
+    runs.append(tuple(cur))
+if not runs:
+    print('NONE')
+    sys.exit(0)
+best = None
+best_score = 0
+for (a, b) in runs:
+    if a < x0 + 40 and (x1 - a) > 300:
+        continue
+    span = b - a
+    cover = 0
+    for yy in range(y0, y1):
+        base = yy * W
+        c = 0
+        for xx in range(a, b + 1, 2):
+            if abs(d[base + xx] - bg) > 18:
+                c += 1
+        if c * 2 >= span * 0.4:
+            cover += 1
+    if cover < 25:
+        continue
+    score = span * cover
+    if score > best_score:
+        best_score = score
+        best = (a, b, cover)
+if not best:
+    best = (runs[0][0], runs[0][1], 0)
+print(best[0], best[1], best[2])
+'''
+
+
+def media_span_ready():
+    want = hashlib.md5(MEDIA_SPAN_PY.rstrip().encode('utf-8')).hexdigest()
+    rc, out, err = sh('md5sum /tmp/wx_span.py 2>/dev/null', timeout=20)
+    got = ((out or '').strip().split(' ') or [''])[0]
+    return got == want
+
+
+def media_span_install():
+    tmp = '/tmp/wx_span.tmp'
+    try:
+        with open(tmp, 'w') as f:
+            f.write(MEDIA_SPAN_PY.rstrip())
+        subprocess.run(['docker', 'cp', tmp, CONTAINER + ':/tmp/wx_span.py'], capture_output=True, text=True, timeout=60)
+        log('media_span: script installed')
+    except Exception as ex:
+        log('media_span: install failed ' + repr(ex))
+
+
+def media_span(x, y, w, h):
+    """返回媒体气泡里真正有画面的横向范围 (x0, x1)，失败返回 None。"""
+    if not media_span_ready():
+        media_span_install()
+    rc, out, err = sh('python3 /tmp/wx_span.py %d %d %d %d 2>/dev/null' % (int(x), int(y), int(w), int(h)), timeout=30)
+    ln = (out or '').strip().splitlines()
+    if not ln:
+        return None
+    p = ln[-1].split()
+    try:
+        x0, x1 = int(p[0]), int(p[1])
+    except Exception:
+        return None
+    log('media_span: ' + ' '.join(p)[:160])
+    return (x0, x1) if x1 - x0 >= 12 else None
+
+
+def media_points(rx, ry):
+    """候选点击点：图片/视频气泡先按「真正有画面的横向范围」撒点，再退回调用方坐标。"""
+    pts = []
+    try:
+        bl = bubbles_list()
+        for it in (bl.get('items') or []):
+            if it.get('kind') not in ('image', 'video'):
+                continue
+            if not (rx >= it['x'] - 4 and rx <= it['x'] + it['w'] + 4 and ry >= it['y'] - 4 and ry <= it['y'] + it['h'] + 4):
+                continue
+            y = it['y'] + int(it['h'] * 0.5)
+            sp = media_span(it['x'], it['y'], it['w'], it['h'])
+            if sp:
+                x0, x1 = sp
+                for f in (0.5, 0.3, 0.7, 0.15, 0.85):
+                    pts.append((x0 + int((x1 - x0) * f), y))
+            for f in (0.5, 0.72, 0.3):
+                pts.append((it['x'] + int(it['w'] * f), y))
+            break
+    except Exception as ex:
+        log('media_points err ' + repr(ex)[:120])
+    pts.append((int(rx), int(ry)))
+    seen = []
+    for p in pts:
+        if p not in seen:
+            seen.append(p)
+    return seen[:5]
+
+
+DIALOG_PY = r'''
+import json, os
+os.environ.setdefault('DISPLAY', ':20')
+res = {'ok': True, 'title': '', 'roles': [], 'buttons': [], 'exists': False}
+YES = chr(26159)
+NO = chr(21542)
+CANCEL = chr(21462) + chr(28040)
+SAVE = chr(20445) + chr(23384)
+REPLACE = chr(26367) + chr(25442)
+SAVEAS = chr(21478) + chr(23384) + chr(20026)
+EXISTS = chr(24050) + chr(23384) + chr(22312)
+try:
+    import gi
+    gi.require_version('Atspi', '2.0')
+    from gi.repository import Atspi
+    Atspi.init()
+    d = Atspi.get_desktop(0)
+
+    def walk(e):
+        try:
+            n = e.get_name() or ''
+            role = e.get_role_name() or ''
+            r = e.get_extents(Atspi.CoordType.SCREEN)
+            if role in ('alert', 'dialog', 'frame') and (SAVEAS in n or 'Save' in n):
+                res['title'] = n
+                res['roles'].append(role)
+            if EXISTS in n:
+                res['exists'] = True
+            if role == 'button' and n and r.width > 0 and r.height > 0:
+                if n in (YES, NO, CANCEL, SAVE, REPLACE):
+                    res['buttons'].append({'name': n, 'rect': [r.x, r.y, r.width, r.height]})
+            for i in range(e.get_child_count()):
+                walk(e.get_child_at_index(i))
+        except Exception:
+            pass
+    for i in range(d.get_child_count()):
+        walk(d.get_child_at_index(i))
+except Exception as ex:
+    res = {'ok': False, 'err': repr(ex), 'title': '', 'roles': [], 'buttons': [], 'exists': False}
+print(json.dumps(res, ensure_ascii=False))
+'''
+
+
+def dialog_ready():
+    want = hashlib.md5(DIALOG_PY.strip().encode('utf-8')).hexdigest()
+    try:
+        _rc, _o, _e = sh('test -s /tmp/wx_dialog.py && echo yes', timeout=20)
+        if 'yes' not in (_o or ''):
+            return False
+        _rc2, _o2, _e2 = sh('md5sum /tmp/wx_dialog.py 2>/dev/null', timeout=20)
+        cur = (_o2 or '').split()
+        if cur and cur[0] == want:
+            return True
+        log('dialog: script stale (' + (cur[0] if cur else 'none') + ' != ' + want + ') -> reinstall')
+        return False
+    except Exception:
+        return False
+
+
+def dialog_install():
+    try:
+        with open('/tmp/wx_dialog_py.tmp', 'w', encoding='utf-8') as fh:
+            fh.write(DIALOG_PY.strip() + chr(10))
+        sh('docker cp /tmp/wx_dialog_py.tmp ' + CONTAINER + ':/tmp/wx_dialog.py', timeout=40)
+        log('dialog: script installed')
+    except Exception as ex:
+        log('dialog: install failed ' + repr(ex))
+
+
+def dialog_state():
+    if not dialog_ready():
+        dialog_install()
+    _rc, _o, _e = sh('python3 /tmp/wx_dialog.py', timeout=60)
+    out = _o or ''
+    for line in reversed(out.strip().splitlines()):
+        line = line.strip()
+        if line.startswith('{'):
+            try:
+                return json.loads(line)
+            except Exception:
+                pass
+    return {'ok': False, 'title': '', 'buttons': [], 'exists': False}
+
+
+def stuck_close():
+    """关掉卡住的「另存为」/覆盖确认框（点 否 → 取消），返回是否已干净。"""
+    for i in range(4):
+        st = dialog_state()
+        if not (st.get('title') or st.get('exists')):
+            return True
+        # 先用 pelorus 引用点（最可靠，Qt 自绘控件也能定位）
+        for w in pelorus_windows():
+            if w.get('id') in (pelorus_main(),):
+                continue
+            tt = str(w.get('title') or '')
+            if '另存为' not in tt and 'Save' not in tt:
+                continue
+            txt = look(w.get('id'))
+            refs = save_look_refs(txt)
+            pick2 = None
+            for ref, desc in refs:
+                if re.search(r'button|按钮', desc, re.I) and re.search(r'(取消|否|Cancel|No)', desc):
+                    if re.search(r'(是|Yes)', desc):
+                        continue
+                    pick2 = (ref, desc)
+                    break
+            if pick2:
+                r2 = save_tool('click', {'ref': pick2[0]})
+                log('dialog: pelorus close ' + str(w.get('id')) + ' ' + pick2[1][:60] + ' -> ' + str(r2)[:80])
+                time.sleep(0.8)
+                continue
+        btns = st.get('buttons') or []
+        pick = None
+        for nm in (chr(21542), chr(21462) + chr(28040)):
+            for b in btns:
+                if b.get('name') == nm:
+                    pick = b
+                    break
+            if pick:
+                break
+        log('dialog: stuck(' + str(st.get('title')) + ' exists=' + str(st.get('exists')) + ') pick=' + (pick['name'] if pick else 'none'))
+        if not pick:
+            break
+        x, y, w, h = pick['rect']
+        sh('xdotool mousemove %d %d; sleep 0.12; xdotool click 1' % (x + w // 2, y + h // 2), timeout=20)
+        time.sleep(0.7)
+    st = dialog_state()
+    return not (st.get('title') or st.get('exists'))
+
+
+def bubble_save(x, y):
+    """对聊天里的图片/视频气泡：微信右键菜单 → 另存为 → 落 outbox，返回 {ok,name,size,path}。
+    结果只放 SAVE['last']，不进 pending（避免客户端另存为弹窗抢），由调用方按需下载。
+    """
+    if SAVE.get('busy'):
+        return {'ok': False, 'reason': 'busy'}
+    SAVE['busy'] = True
+    SAVE['last'] = None
+    try:
+        try:
+            log('bubble_save: stuck_close -> ' + str(stuck_close()))
+        except Exception as _ex:
+            log('bubble_save: stuck_close err ' + repr(_ex))
+        for _w, _t in save_dialog_ids():
+            log('bubble_save: close leftover dialog ' + str(_w) + ' ' + str(_t))
+            sh('xdotool key --clearmodifiers Escape', timeout=15)
+            time.sleep(0.35)
+            sh('xdotool key --clearmodifiers Escape', timeout=15)
+            time.sleep(0.35)
+        rx, ry = int(x), int(y)
+        its = []
+        tried = []
+        for (px, py) in media_points(rx, ry):
+            tried.append([px, py])
+            its = menu_probe(px, py)
+            if its:
+                break
+        names = [m.get('name') for m in its]
+        log('bubble_save: menu (' + str(len(names)) + ') ' + repr(names)[:200] + ' pts=' + repr(tried)[:120])
+        pick = None
+        for m in its:
+            n = m.get('name') or ''
+            if any(k in n for k in SAVE_MENU_KEYS) and (chr(21462) + chr(28040)) not in n:
+                pick = m
+                break
+        if not pick:
+            sh('xdotool key --clearmodifiers Escape', timeout=15)
+            log('bubble_save: no save-as item in menu')
+            return {'ok': False, 'reason': 'no-save-item', 'items': names}
+        rc_ = pick.get('rect') or []
+        if len(rc_) == 4:
+            px, py, pw, ph = [int(v) for v in rc_]
+        else:
+            px, py, pw, ph = int(pick['x']), int(pick['y']), int(pick['w']), int(pick['h'])
+        cx = px + pw // 2
+        cy = py + ph // 2
+        log('bubble_save: click ' + str(pick.get('name')) + ' @' + str(cx) + ',' + str(cy))
+        sh('xdotool mousemove %d %d; sleep 0.12; xdotool click 1' % (cx, cy), timeout=20)
+        wid = None
+        title = ''
+        for i in range(60):
+            ids = save_dialog_ids()
+            if ids:
+                wid, title = ids[0]
+                break
+            time.sleep(0.2)
+        if not wid:
+            log('bubble_save: no save dialog after menu click')
+            return {'ok': False, 'reason': 'no-dialog'}
+        SAVE['drag'] = True
+        try:
+            save_handle(wid, title)
+        finally:
+            SAVE['drag'] = False
+        res = SAVE.get('last')
+        if not res:
+            log('bubble_save: save_handle produced nothing')
+            return {'ok': False, 'reason': 'save-failed'}
+        log('bubble_save: ok ' + str(res.get('name')) + ' ' + str(res.get('size')) + 'B')
+        return {'ok': True, 'name': res.get('name'), 'size': res.get('size'), 'path': res.get('path')}
+    except Exception as ex:
+        log('bubble_save err ' + repr(ex))
+        return {'ok': False, 'reason': 'error ' + repr(ex)[:160]}
+    finally:
+        SAVE['busy'] = False
+
+
+def msgfile_find(name):
+    """在 /config/xwechat_files 下找同名文件，返回宿主路径（最新 mtime）。"""
+    name = os.path.basename((name or '').replace(chr(92), '/'))
+    if not name:
+        return None
+    fp0 = os.path.join(SAVE['dir'], name)
+    try:
+        st0 = os.stat(fp0)
+        if st0.st_size > 0:
+            return (st0.st_mtime, fp0, st0.st_size)
+    except Exception:
+        pass
+    roots = [os.path.join(DATA, 'xwechat_files')]
+    best = None
+    for root in roots:
+        for dirpath, dirnames, filenames in os.walk(root):
+            if '/msg/file/' not in (dirpath + '/') and not dirpath.endswith('/msg/file'):
+                pass
+            if name in filenames:
+                fp = os.path.join(dirpath, name)
+                try:
+                    st = os.stat(fp)
+                except Exception:
+                    continue
+                if st.st_size <= 0:
+                    continue
+                if best is None or st.st_mtime > best[0]:
+                    best = (st.st_mtime, fp, st.st_size)
+    return best
+
+
+def save_tool(name, args, timeout=60):
+    try:
+        r = api_post('/api/pelorus/tool', {'name': name, 'arguments': args}, timeout=timeout)
+        return r.get('text') or ''
+    except Exception as ex:
+        return 'ERR ' + repr(ex)
+
+
+def save_handle(wid, title):
+    """pelorus 无障碍接管「另存为」：填 outbox 全路径 → 点保存 → 等落盘 → 入 pending。
+    绝不盲发按键（v5.4.7 盲发 ctrl+v+Return 曾把路径粘进聊天框发给了好友）。
+    """
+    SAVE['seen'][str(wid)] = time.time()
+    sh('mkdir -p ' + SAVE['dir'] + ' && chmod 777 ' + SAVE['dir'], timeout=20)
+    before = set(save_ls())
+    log('save: dialog id=' + str(wid) + ' title=' + str(title))
+    txt = look(wid)
+    if not txt:
+        log('save: look empty -> abort (no blind keys)')
+        return
+    log('save: a11y len=' + str(len(txt)))
+    for i in range(0, min(len(txt), 1800), 600):
+        log('save: A11Y ' + str(i) + ' ' + txt[i:i + 600].replace(chr(10), ' | '))
+    refs = save_look_refs(txt)
+    fld = save_pick_field(refs)
+    btn = save_pick_button(refs)
+    log('save: field=' + repr(fld) + ' btn=' + repr(btn))
+    if not fld:
+        log('save: no filename field -> abort (no blind keys)')
+        return
+    name = save_suggest_name(fld[1]) or ('wxfile-' + time.strftime('%Y%m%d-%H%M%S'))
+    ext = os.path.splitext(name)[1] or ''
+    # xdotool/pelorus 打中文会丢字，故一律用纯 ASCII 的唯一临时名落盘，成功后改回原名
+    wname = 'wxdl-' + str(int(time.time() * 1000)) + ext
+    target = SAVE['dir'] + '/' + wname
+    sh('rm -f ' + shell_q(target), timeout=20)
+    before.discard(name)
+    log('save: type ref=' + fld[0] + ' -> ' + target)
+    if 'ERR' in save_tool('type', {'ref': fld[0], 'text': target, 'replace': True}):
+        log('save: type failed')
+    time.sleep(0.6)
+    hit = 'none'
+    for attempt in range(3):
+        if btn:
+            r = save_tool('click', {'ref': btn[0]})
+        else:
+            r = save_tool('key', {'keys': 'Return'}, timeout=30)
+        log('save: commit try ' + str(attempt + 1) + ' -> ' + str(r)[:120])
+        if 'earlier look' in r or 'has changed' in r:
+            txt = look(wid)
+            refs = save_look_refs(txt)
+            f2 = save_pick_field(refs)
+            btn = save_pick_button(refs)
+            log('save: re-look field=' + repr(f2) + ' btn=' + repr(btn))
+            if f2 and f2[0] != (fld[0] if fld else ''):
+                save_tool('type', {'ref': f2[0], 'text': target, 'replace': True})
+                time.sleep(0.4)
+            continue
+        hit = 'ok'
+        break
+    # 覆盖确认框：可能作为 alert 子节点出现在同一对话框里，也可能是新窗口
+    for i in range(4):
+        time.sleep(0.4)
+        see = look(wid) or ''
+        for w in pelorus_windows():
+            if w.get('id') in (wid, pelorus_main()):
+                continue
+            see += chr(10) + (look(w.get('id')) or '')
+        if not re.search(r'(已存在|替换|覆盖|already exists|Replace)', see):
+            if i == 0:
+                continue
+            break
+        cf = save_pick_confirm(save_look_refs(see))
+        log('save: overwrite prompt -> ' + repr(cf))
+        if not cf:
+            break
+        save_tool('click', {'ref': cf[0]})
+        time.sleep(0.6)
+    got = None
+    for i in range(40):
+        time.sleep(0.4)
+        cand = [x for x in save_ls() if x not in before]
+        if wname in cand:
+            cand = [wname]
+        elif name in cand:
+            cand = [name]
+        if cand:
+            a = save_sz(cand[0])
+            time.sleep(0.5)
+            b = save_sz(cand[0])
+            if b and a == b:
+                got = cand[0]
+                break
+        if i == 10 and save_dialog_ids() and hit != 'ok':
+            log('save: dialog still open, retry commit')
+            if btn:
+                save_tool('click', {'ref': btn[0]})
+            else:
+                save_tool('key', {'keys': 'Return'}, timeout=30)
+    if not got:
+        log('save: nothing landed in outbox (cancelled or blocked)')
+        return
+    if name and got != name:
+        try:
+            sp = os.path.join(SAVE['dir'], got)
+            dp = os.path.join(SAVE['dir'], name)
+            if SAVE.get('drag') and os.path.exists(dp):
+                try:
+                    os.remove(dp)
+                except Exception:
+                    pass
+            if not os.path.exists(dp):
+                os.rename(sp, dp)
+                log('save: renamed ' + got + ' -> ' + name)
+                got = name
+        except Exception as e:
+            log('save: rename failed ' + repr(e))
+    host = ctr_to_host(SAVE['dir'] + '/' + got)
+    item = {'id': got + '#' + str(int(time.time())), 'name': got,
+            'path': host, 'size': save_sz(got), 'ts': int(time.time())}
+    with SAVE_LOCK:
+        SAVE['last'] = dict(item)
+        if not SAVE.get('drag'):
+            SAVE['pending'].append(item)
+    log('save: exported ' + got + ' -> ' + host + (' (drag)' if SAVE.get('drag') else ''))
+
+
+def save_watch():
+    log('save_watch: start (outbox ' + SAVE['dir'] + ')')
+    while True:
+        try:
+            if SAVE.get('busy'):
+                time.sleep(0.3)
+                continue
+            now = time.time()
+            for k in list(SAVE['seen'].keys()):
+                if now - SAVE['seen'][k] > 240:
+                    SAVE['seen'].pop(k, None)
+            for wid, title in save_dialog_ids():
+                if str(wid) in SAVE['seen']:
+                    continue
+                try:
+                    save_handle(wid, title)
+                except Exception as ex:
+                    log('save: handle failed ' + repr(ex))
+        except Exception as ex:
+            log('save_watch err ' + repr(ex))
+        time.sleep(1.0)
+
+
+def clean_name(n):
+    n = (n or '').replace(chr(92), '/')
+    n = os.path.basename(n)
+    for c in [":", "*", "?", '"', "<", ">", "|", chr(0), chr(10), chr(13)]:
+        n = n.replace(c, '_')
+    n = n.strip().lstrip(".")
+    if not n:
+        n = 'file-' + time.strftime('%Y%m%d-%H%M%S')
+    return n
+
+
+def save_to_desktop(name, data):
+    target = os.path.join(DESKTOP, name)
+    try:
+        with open(target, 'wb') as f:
+            f.write(data)
+    except Exception as ex:
+        log('direct write failed, fallback docker cp: ' + repr(ex))
+        tmp = os.path.join(RUN, 'up-' + str(int(time.time() * 1000)))
+        with open(tmp, 'wb') as f:
+            f.write(data)
+        subprocess.run(['docker', 'cp', tmp, CONTAINER + ':/config/Desktop/' + name], capture_output=True, timeout=180)
+        try:
+            os.remove(tmp)
+        except Exception:
+            pass
+    q = chr(34)
+    p = q + "/config/Desktop/" + name + q
+    sh('chmod 644 ' + p + ' ; chown 1000:1000 ' + p + ' ; ls -l ' + p, timeout=30)
+    return target
+
+
+def save_perms(name):
+    """v5.8（小欧 / D8）：流式落盘后与 save_to_desktop 同款的权限修正（容器内 uid 1000 可读写）"""
+    q = chr(34)
+    p = q + "/config/Desktop/" + name + q
+    sh('chmod 644 ' + p + ' ; chown 1000:1000 ' + p + ' ; ls -l ' + p, timeout=30)
+
+
+def host_copy(src, dst):
+    """v5.8（小欧 / D9）：宿主侧文件复制（大文件：中转目录 → Desktop 发送源），失败降级 docker cp"""
+    try:
+        with open(src, 'rb') as fi, open(dst, 'wb') as fo:
+            while True:
+                chunk = fi.read(1 << 20)
+                if not chunk:
+                    break
+                fo.write(chunk)
+        return True
+    except Exception as ex:
+        log('host_copy direct failed: ' + repr(ex))
+    try:
+        p = subprocess.run(['docker', 'cp', src, CONTAINER + ':/config/Desktop/' + os.path.basename(dst)],
+                           capture_output=True, timeout=1800)
+        return p.returncode == 0
+    except Exception as ex:
+        log('host_copy docker cp failed: ' + repr(ex))
+        return False
+
+
+def click_send_btn(wid, x, y, ww, hh):
+    cx = x + BTN_X
+    cy = y + hh - BTN_DY
+    sh('wmctrl -i -a ' + wid + ' ; sleep 0.6', timeout=30)
+    sh('xdotool mousemove ' + str(cx) + ' ' + str(cy) + ' click 1', timeout=30)
+    return cx, cy
+
+
+def wait_dialog(seconds=6.0):
+    end = time.time() + seconds
+    while time.time() < end:
+        time.sleep(0.25)
+        ds = dialog_ids()
+        if ds:
+            return ds[-1][0]
+    return None
+
+
+def fill_path(path, mode='paste', dlg=None):
+    # 关键：先把焦点给「选择文件」对话框，否则 ctrl+v 会粘到微信输入框里（表现为输入框出现一行路径文本）
+    if dlg:
+        sh('wmctrl -i -a ' + str(dlg) + ' ; sleep 0.5', timeout=30)
+    if mode == 'type':
+        sh('xdotool key --clearmodifiers ctrl+a', timeout=30)
+        sh('xdotool type --delay 150 ' + shell_q(path) + ' ; sleep 0.8', timeout=90)
+        return 'type'
+    # 剪贴板粘贴：xdotool type 对中文会丢字（实测 "小店二安装明细.xls" 少了一个「装」）
+    rc, out, err = sh('if command -v xclip >/dev/null 2>&1; then printf %s ' + shell_q(path) +
+                      ' | xclip -selection clipboard && sleep 0.4 && xdotool key --clearmodifiers ctrl+a && sleep 0.25' +
+                      ' && xdotool key --clearmodifiers ctrl+v && sleep 0.8 && echo PASTED; else echo NO_XCLIP; fi', timeout=60)
+    if 'PASTED' in (out or ''):
+        return 'paste'
+    log('clipboard paste unavailable: ' + ((err or '') + (out or ''))[:160])
+    return fill_path(path, mode='type')
+
+
+def wait_path_filled(dlg, path, secs=2.5):
+    # 读对话框无障碍树，确认「文件名称」里真的写进了路径
+    end = time.time() + secs
+    base = os.path.basename(path)
+    while time.time() < end:
+        t = look(dlg)
+        if path in t or (base and ('"' + base) in t):
+            return True
+        time.sleep(0.3)
+    return False
+
+
+def dismiss_dialogs():
+    for i in range(3):
+        if not dialog_ids():
+            return True
+        sh('xdotool key --clearmodifiers Return ; sleep 0.5 ; xdotool key --clearmodifiers Escape ; sleep 0.6', timeout=30)
+    return not dialog_ids()
+
+def pick_watch():
+    # 轮询远端窗口：出现微信的「选择文件」框就通知网页侧，让它弹本机资源管理器
+    while True:
+        time.sleep(1.0)
+        try:
+            if PICK['sending']:
+                continue
+            ds = dialog_ids()
+            if ds:
+                if not PICK['pending']:
+                    PICK['pending'] = True
+                    PICK['ts'] = time.time()
+                    log('pick: seen file dialog ' + str([d[1] for d in ds]))
+                    set_job(stage='pick', pct=0, msg='微信里点了「发送文件」，请在电脑上选择文件', ok=None, name='', step='pick-wait')
+            elif PICK['pending'] and (time.time() - PICK['ts']) > 3.0:
+                PICK['pending'] = False
+                log('pick: file dialog closed')
+                if JOB.get('stage') == 'pick':
+                    set_job(stage='idle', pct=0, msg='', ok=None, name='', step='pick-closed')
+        except Exception as ex:
+            log('pick_watch: ' + repr(ex))
+
+
+def chat_text():
+    # 微信会重建窗口，id 变了 look 就会失败 -> 这里重取一次，避免误判「没有打开的会话」
+    wid = pelorus_main()
+    txt = look(wid)
+    if send_btn_state(txt) is None:
+        time.sleep(0.6)
+        wid2 = pelorus_main()
+        if wid2 and wid2 != wid:
+            t2 = look(wid2)
+            if t2:
+                txt = t2
+    return txt
+
+
+def send_btn_state(txt):
+    # None=没有发送按钮（没打开会话）；True=可发送（输入区有内容）；False=禁用（空）
+    for line in (txt or '').splitlines():
+        if 'button "' + chr(21457) + chr(36865) + '"' in line:
+            return 'disabled' not in line
+    return None
+
+
+def send_file(name):
+    PICK['sending'] = True
+    try:
+        return _send_file(name)
+    finally:
+        PICK['sending'] = False
+        PICK['pending'] = False
+
+
+def _send_file(name):
+    path = '/config/Desktop/' + name
+    set_job(stage='send', pct=8, msg='正在定位微信窗口', ok=None, name=name, step='start ' + name)
+    w = wx_win()
+    if not w:
+        set_job(stage='fail', pct=0, msg='没找到微信窗口，请先登录微信', ok=False)
+        return False
+    area, wid, x, y, ww, hh, title, widnum = w
+    set_job(pct=18, msg='正在激活微信窗口', step='win ' + wid + ' ' + str(ww) + 'x' + str(hh) + '+' + str(x) + '+' + str(y))
+    sh('wmctrl -i -a ' + wid + ' ; sleep 0.6', timeout=30)
+    before = chat_text()
+    if before and send_btn_state(before) is None:
+        set_job(stage='fail', pct=0, msg='当前没有打开的会话，请先在微信里点开一个聊天窗口', ok=False, step='no chat open')
+        return False
+    cx = x + BTN_X
+    cy = y + hh - BTN_DY
+    set_job(pct=30, msg='正在打开发送文件对话框', step='click ' + str(cx) + ',' + str(cy))
+    sh('xdotool mousemove ' + str(cx) + ' ' + str(cy) + ' click 1', timeout=30)
+    dlg = wait_dialog(6.0)
+    if dlg is None:
+        set_job(stage='fail', pct=0, msg='没能打开选择文件对话框（微信可能不在前台）', ok=False, step='no dialog')
+        return False
+    attached = False
+    modes = ['paste', 'type']
+    for i, mode in enumerate(modes):
+        set_job(pct=45, msg='对话框已打开，正在填入路径' + ('（重试）' if i else ''), step='dialog ' + str(dlg) + ' ' + mode)
+        used = fill_path(path, mode, dlg=dlg)
+        if not wait_path_filled(dlg, path, 3.0):
+            log('fill not confirmed in dialog ' + str(dlg) + ' mode=' + used)
+            set_job(pct=50, msg='路径没填进对话框，正在重试', step='fill-unconfirmed ' + used)
+            dismiss_dialogs()
+            used = None
+        if used:
+            sh('xdotool key Return', timeout=30)
+            time.sleep(1.3)
+        if not dialog_ids():
+            # 对话框关了：用「发送」按钮是否可用判断是否真的挂上了（待发附件不会出现在无障碍文本里）
+            after = chat_text()
+            if send_btn_state(after) is True:
+                attached = True
+                set_job(pct=70, msg='文件已挂到输入框', step='attached (' + used + ')')
+                break
+            if send_btn_state(after) is None:
+                set_job(stage='fail', pct=0, msg='微信没有打开的会话，请先点开一个聊天', ok=False, step='no chat after attach')
+                return False
+            log('attach try ' + str(i) + ': dialog closed but send button still disabled (' + used + ')')
+            set_job(pct=50, msg='文件没挂上，正在重试', step='retry after ' + used)
+        else:
+            log('attach try ' + str(i) + ': dialog still open, dialogs=' + str([d[1] for d in dialog_ids()]))
+            set_job(pct=50, msg='路径没被接受，正在重试', step='dialog still open after ' + used)
+            dismiss_dialogs()
+        if i == len(modes) - 1:
+            break
+        sh('wmctrl -i -a ' + wid + ' ; sleep 0.5', timeout=30)
+        sh('xdotool mousemove ' + str(cx) + ' ' + str(cy) + ' click 1', timeout=30)
+        dlg = wait_dialog(6.0)
+        if dlg is None:
+            time.sleep(1.0)
+            sh('wmctrl -i -a ' + wid + ' ; sleep 0.4', timeout=30)
+            sh('xdotool mousemove ' + str(cx) + ' ' + str(cy) + ' click 1', timeout=30)
+            dlg = wait_dialog(6.0)
+        if dlg is None:
+            break
+    if not attached:
+        # 失败也必须把「文件未找到」这类模态框关掉，否则它会压住整个页面（用户表现为「点不动」）
+        dismiss_dialogs()
+        set_job(stage='fail', pct=0, msg='没能把文件挂进输入框（路径可能无效）', ok=False, step='dialog still open')
+        return False
+    # 焦点回到聊天输入区，等用户自己按回车发送
+    sh('wmctrl -i -a ' + wid + ' ; sleep 0.5', timeout=30)
+    if AUTO_SEND:
+        set_job(pct=85, msg='正在发送', step='auto send')
+        sh('xdotool key Return', timeout=30)
+        time.sleep(1.4)
+        after = chat_text()
+        ok = after.count(name) > before.count(name)
+        if ok:
+            set_job(stage='done', pct=100, msg='已发送：' + name, ok=True, step='verified in message list')
+        else:
+            set_job(stage='done', pct=100, msg='已点了发送，但没在消息列表里找到它，请人工确认', ok=True, step='unverified')
+        return ok
+    time.sleep(0.6)
+    after = chat_text()
+    staged = send_btn_state(after) is True
+    set_job(stage='done', pct=100, msg='已放入输入框，按回车发送', ok=True, step='staged' + ('' if staged else ' (unverified)'))
+    return True
+
+
+def shell_q(s):
+    return chr(39) + s.replace(chr(39), chr(39) + chr(92) + chr(39) + chr(39)) + chr(39)
+
+
+def parse_multipart(body, ctype):
+    m = re.search(r'boundary=([^;]+)', ctype or '')
+    if not m:
+        return None, None
+    b = ('--' + m.group(1).strip().strip(chr(34))).encode('utf-8')
+    for part in body.split(b):
+        if b'filename=' not in part:
+            continue
+        head, sep, rest = part.partition(b'\r\n\r\n')
+        if not sep:
+            continue
+        mm = re.search(rb'filename="?([^"\r\n;]*)', head)
+        if not mm:
+            continue
+        nm = mm.group(1).decode('utf-8', 'replace')
+        data = rest
+        if data.endswith(b'\r\n'):
+            data = data[:-2]
+        return nm, data
+    return None, None
+
+
+def qs_get(q, key):
+    for kv in (q or '').split('&'):
+        if kv.startswith(key + "="):
+            return urllib.parse.unquote(kv[len(key) + 1:])
+    return ''
+
+
+# ===================== 5.4 双向剪贴板 / 中转目录 / 传输历史 =====================
+# 容器内 clipwatch.sh 采样的落盘目录（容器 /config = 宿主 DATA）
+CLIPSHARE = os.path.join(DATA, 'clipshare')
+CLIPSHARE_CT = '/config/clipshare'
+RELAY_DEFAULT = '/config/relay'
+RELAY = {'dir': RELAY_DEFAULT}
+CLIP_MAX_MB = int(os.environ.get('WX_CLIP_MAX_MB', '64'))
+# v5.8（小欧 / D8）：/api/upload 请求体超过该值走流式落盘（只留 O(64KB) 缓冲，不整块 rfile.read 进内存）
+UPLOAD_MEM_MAX = int(os.environ.get('WX_UPLOAD_MEM_MAX', str(8 * 1024 * 1024)))
+# v5.8（小欧 / D9 / FR-D4）：≥该 MB 数的上传「强制走中转」——先落中转目录（经中转），再复制到 Desktop 作发送源；策略可经环境变量配置
+RELAY_BIG_MB = int(os.environ.get('WX_RELAY_BIG_MB', '20'))
+TRANSFER_MAX = int(os.environ.get('WX_TRANSFER_MAX', '200'))
+TRANSFER_SEQ = 0
+CLIP_LOCK = threading.Lock()
+CLIPWATCH_ENABLED = os.environ.get('WX_CLIPWATCH', '1').lower() in ('1', 'true', 'yes', 'on')
+WATCH = {'ok': None, 'msg': '', 'ts': 0.0}
+
+# ---- P2-1 加固 ----
+# 可选访问令牌：设置环境变量 WX_SIDECAR_TOKEN，或写入 <RUN>/sidecar-token / clipshare/token 后生效。
+# 未配置时保持原有「无鉴权」行为（不破坏客户端），配置后 /api/* 需带 ?t= 或 X-Token。
+SIDECAR_TOKEN = (os.environ.get('WX_SIDECAR_TOKEN') or '').strip()
+
+
+def _load_sidecar_token():
+    global SIDECAR_TOKEN
+    if SIDECAR_TOKEN:
+        return SIDECAR_TOKEN
+    for tp in (os.path.join(RUN, 'sidecar-token'), os.path.join(CLIPSHARE, 'token')):
+        try:
+            with open(tp, 'r', encoding='utf-8', errors='replace') as f:
+                t = (f.read() or '').strip()
+            if t:
+                SIDECAR_TOKEN = t
+                return t
+        except Exception:
+            pass
+    return ''
+
+
+ECHO_LOCK = threading.Lock()
+ECHO_HASHES = []          # [(hash, ts)] 侧车最近写入剪贴板的 hash（P3-7 并发 POST 不互相覆盖）
+ECHO_KEEP_SEC = 30
+HOFF_ASYNC_MB = int(os.environ.get('WX_HANDOFF_ASYNC_MB', '4'))
+
+
+def b64(data):
+    return base64.b64encode(data).decode('ascii')
+
+
+def sh_in(cmd, data, timeout=120):
+    """像 sh()，但把 data 从 stdin 送进容器（避免超长命令行/引号问题）"""
+    full = ['docker', 'exec', '-i', CONTAINER, 'bash', '-lc', 'export DISPLAY=' + DISPLAY + '; ' + cmd]
+    try:
+        p = subprocess.run(full, input=data, capture_output=True, timeout=timeout)
+    except Exception as ex:
+        return 1, '', 'exec failed: ' + repr(ex)
+    return p.returncode, (p.stdout or b'').decode('utf-8', 'replace'), (p.stderr or b'').decode('utf-8', 'replace')
+
+
+def ctr_cat(path, timeout=120):
+    """docker exec cat 取容器文件，失败返回 None"""
+    try:
+        p = subprocess.run(['docker', 'exec', CONTAINER, 'cat', path], capture_output=True, timeout=timeout)
+    except Exception as ex:
+        log('ctr_cat ' + path + ' failed: ' + repr(ex))
+        return None
+    if p.returncode != 0:
+        return None
+    return p.stdout or b''
+
+
+def ctr_to_host(p):
+    p = p or ''
+    if p == '/config':
+        return DATA
+    if p.startswith('/config/'):
+        return os.path.join(DATA, p[len('/config/'):])
+    return p
+
+
+def host_to_ctr(p):
+    p = p or ''
+    if p == DATA:
+        return '/config'
+    if p.startswith(DATA + '/'):
+        return '/config/' + p[len(DATA) + 1:]
+    return p
+
+
+def clipshare_read(name):
+    """优先宿主直读（root 跑侧车时 /config 可读），无权限降级 docker exec cat"""
+    hp = os.path.join(CLIPSHARE, name)
+    try:
+        with open(hp, 'rb') as f:
+            return f.read()
+    except Exception:
+        return ctr_cat(CLIPSHARE_CT + '/' + name)
+
+
+def clipshare_write(name, data):
+    """写 /config/clipshare/<name>：先试宿主直写，失败降级 docker exec cat >"""
+    hp = os.path.join(CLIPSHARE, name)
+    try:
+        os.makedirs(CLIPSHARE, exist_ok=True)
+        tmp = hp + '.tmp' + str(int(time.time() * 1000))
+        with open(tmp, 'wb') as f:
+            f.write(data)
+        os.replace(tmp, hp)
+        return True
+    except Exception:
+        pass
+    q = shell_q(CLIPSHARE_CT + '/' + name)
+    rc, out, err = sh_in('mkdir -p ' + shell_q(CLIPSHARE_CT) + ' && cat > ' + q, data, timeout=120)
+    if rc != 0:
+        log('clipshare_write ' + name + ' failed: ' + (err or out)[:200])
+        return False
+    return True
+
+
+def put_container_file(ctpath, data):
+    hp = ctr_to_host(ctpath)
+    try:
+        d = os.path.dirname(hp)
+        if d:
+            os.makedirs(d, exist_ok=True)
+        tmp = hp + '.tmp' + str(int(time.time() * 1000))
+        with open(tmp, 'wb') as f:
+            f.write(data)
+        os.replace(tmp, hp)
+        return True
+    except Exception:
+        pass
+    # P3-4：降级写入也要原子替换，别把正在被 bash 读取的脚本（如 clipwatch.sh）就地截断
+    q = shell_q(ctpath)
+    tmpq = shell_q(ctpath + '.tmp.' + str(int(time.time() * 1000)))
+    cmd = ('mkdir -p ' + shell_q(os.path.dirname(ctpath) or '/tmp') +
+           ' && cat > ' + tmpq + ' && mv -f ' + tmpq + ' ' + q)
+    rc, out, err = sh_in(cmd, data, timeout=120)
+    if rc != 0:
+        log('put_container_file ' + ctpath + ' failed: ' + (err or out)[:200])
+        return False
+    return True
+
+
+def sha1_text(text):
+    return hashlib.sha1(text.encode('utf-8')).hexdigest()
+
+
+def sha1_bytes(data):
+    return hashlib.sha1(data).hexdigest()
+
+
+def clip_echo_hash(h):
+    """记录「侧车刚写进 X 剪贴板」的 hash，clipwatch 3 秒内据此忽略回声。
+
+    P3-7：并发 POST 不再互相覆盖——echo.json 里保存最近的 hash 数组，
+    同时保留顶层 "hash"（最新一条）以兼容旧版 clipwatch。
+    """
+    if not h:
+        return
+    now = int(time.time())
+    try:
+        with ECHO_LOCK:
+            ECHO_HASHES.append((h, now))
+            while ECHO_HASHES and (len(ECHO_HASHES) > 20 or now - ECHO_HASHES[0][1] > ECHO_KEEP_SEC):
+                ECHO_HASHES.pop(0)
+            hs = [x[0] for x in ECHO_HASHES]
+            payload = {'hash': h, 'ts': now, 'hashes': hs}
+        clipshare_write('echo.json', json.dumps(payload).encode('utf-8'))
+    except Exception as ex:
+        log('clip echo write failed: ' + repr(ex))
+
+
+def clip_state():
+    raw = clipshare_read('state.json')
+    st = {}
+    if raw:
+        try:
+            st = json.loads(raw.decode('utf-8', 'replace'))
+        except Exception:
+            st = {}
+    if not isinstance(st, dict):
+        st = {}
+    kind = st.get('kind') or 'none'
+    if kind not in ('text', 'image', 'file', 'none'):
+        kind = 'none'
+    try:
+        seq = int(st.get('seq') or 0)
+        size = int(st.get('size') or 0)
+        ts = int(st.get('ts') or 0)
+    except Exception:
+        seq, size, ts = 0, 0, 0
+    return {'ok': True, 'seq': seq, 'kind': kind, 'name': str(st.get('name') or ''), 'size': size,
+            'ts': ts, 'mime': str(st.get('mime') or ''), 'hash': str(st.get('hash') or '')}
+
+
+def clip_paths():
+    raw = clipshare_read('files.txt') or b''
+    out = []
+    for line in raw.decode('utf-8', 'replace').splitlines():
+        line = line.strip()
+        if line:
+            out.append(line)
+    return out
+
+
+def clip_pull(seq=None):
+    st = clip_state()
+    res = {'ok': True, 'seq': st['seq'], 'kind': st['kind'], 'name': st['name'],
+           'size': st['size'], 'ts': st['ts']}
+    # P3-2：尊重 ?seq=N——客户端拿到的 seq 若已过期，明确告知 stale，避免把新内容当旧事件
+    if seq not in (None, ''):
+        try:
+            want = int(seq)
+        except Exception:
+            want = None
+        if want is not None:
+            res['requested_seq'] = want
+            res['stale'] = (want != st['seq'])
+    if st['kind'] == 'text':
+        raw = clipshare_read('data.txt')
+        res['text'] = (raw or b'').decode('utf-8', 'replace')
+    elif st['kind'] == 'image':
+        raw = clipshare_read('data.png') or b''
+        res['data'] = b64(raw)
+        res['mime'] = st.get('mime') or 'image/png'
+    elif st['kind'] == 'file':
+        cps = clip_paths()
+        res['paths'] = [ctr_to_host(p) for p in cps]       # 契约：宿主路径
+        res['paths_container'] = cps                        # 附带：容器路径
+        res['urls'] = ['/api/clip/file?i=' + str(i) for i in range(len(cps))]
+    return res
+
+
+def relay_load():
+    raw = clipshare_read('relay.json')
+    if raw:
+        try:
+            d = json.loads(raw.decode('utf-8', 'replace')).get('dir')
+            nd = norm_relay_dir(d)
+            if nd:
+                RELAY['dir'] = nd
+        except Exception:
+            pass
+    return RELAY['dir']
+
+
+RELAY_ROOT = '/config/relay'   # v5.8（小欧 / D3）：中转目录白名单根——只允许它下面的子树
+
+
+def relay_dir_allowed(d):
+    """v5.8（小欧 / D3 / AC-30）：中转目录白名单校验——只允许 /config/relay 子树（含根本身）。
+    拒绝 /config/Desktop、/config/xwechat_files 等任意 /config/*：norm_relay_dir 收紧前
+    一旦误配，/api/relay/clean 会把微信数据目录清空（cross-review-小美 D3）。"""
+    try:
+        nd = os.path.normpath(str(d or ''))
+    except Exception:
+        return False
+    root = os.path.normpath(RELAY_ROOT)
+    return nd == root or nd.startswith(root + '/')
+
+
+def outbox_ctr():
+    return os.path.normpath(SAVE['dir'])
+
+
+def under_outbox(hp):
+    """v5.8（小欧 / D4）：路径是否落在 outbox（/config/relay/outbox，另存为/导出待取区）子树内。
+    relay_clean 不能删它（正在进行的导出会 404），relay_usage 也不该把它计入「占用」。"""
+    try:
+        ob = os.path.normpath(ctr_to_host(outbox_ctr()))
+        p = os.path.normpath(str(hp or ''))
+    except Exception:
+        return False
+    return p == ob or p.startswith(ob + os.sep)
+
+
+def norm_relay_dir(d):
+    d = (d or '').strip()
+    if not d:
+        return None
+    if '\x00' in d:
+        return None
+    if d.startswith(DATA):
+        d = '/config' + d[len(DATA):]
+    if not d.startswith('/config/'):
+        return None
+    try:
+        d = os.path.normpath(d)
+    except Exception:
+        return None
+    if not d.startswith('/config/'):
+        return None
+    # v5.8（小欧 / D3）：收紧到 /config/relay 子树，且不能把中转目录指到 outbox（D4）
+    if not relay_dir_allowed(d):
+        return None
+    if d == outbox_ctr() or d.startswith(outbox_ctr() + '/'):
+        return None
+    return d
+
+
+def relay_save():
+    clipshare_write('relay.json', json.dumps({'dir': RELAY['dir']}, ensure_ascii=False).encode('utf-8'))
+
+
+def relay_ensure():
+    d = RELAY['dir']
+    # v5.8（小欧 / D10）：去掉 `; true` —— mkdir 真失败必须返回 False（chmod 是尽力而为、不作判据）
+    rc, out, err = sh('mkdir -p ' + shell_q(d) + ' && { chmod 777 ' + shell_q(d) + ' 2>/dev/null || true; }', timeout=30)
+    return rc == 0
+
+
+def relay_ingest(src_ct, name, kind='out', size=0, src='', path=''):
+    """把容器内文件复制一份到中转目录（同名则加时间戳后缀），并记 transfers"""
+    name = clean_name(name)
+    d = RELAY['dir']
+    stem, ext = os.path.splitext(name)
+    uniq = stem + '-' + time.strftime('%Y%m%d-%H%M%S') + '-' + str(int(time.time() * 1000) % 1000) + ext
+    src_ct = host_to_ctr(src_ct) if str(src_ct).startswith(DATA) else src_ct
+    if os.path.normpath(src_ct) == os.path.normpath(d + '/' + name):
+        transfer_append(kind, name, size, d, status='done', pct=100, src=src, path=path)
+        return src_ct
+    cmd = ('mkdir -p %s ; dst=%s/%s ; if [ -e "$dst" ]; then dst=%s/%s ; fi ; '
+           'cp -f -- %s "$dst" && printf "%%s\\n" "$dst"') % (
+        shell_q(d), shell_q(d), shell_q(name), shell_q(d), shell_q(uniq), shell_q(src_ct))
+    rc, out, err = sh(cmd, timeout=180)
+    dst = ''
+    if rc == 0:
+        for line in (out or '').splitlines():
+            line = line.strip()
+            if line.startswith('/config/') or line.startswith('/'):
+                dst = line
+    if not dst:
+        log('relay_ingest ' + name + ' failed: ' + ((err or '') + (out or ''))[:200])
+        transfer_append(kind, name, size, d, status='fail', pct=0, src=src, path=path)
+        return None
+    log('relay: ' + src_ct + ' -> ' + dst)
+    transfer_append(kind, name, size, d, status='done', pct=100, src=src, path=path)
+    return dst
+
+
+def transfer_append(kind, name, size, d, status='done', pct=100, src='', path=''):
+    global TRANSFER_SEQ
+    with CLIP_LOCK:
+        TRANSFER_SEQ += 1
+        rec = {'id': '%d-%d' % (int(time.time() * 1000), TRANSFER_SEQ), 'dir': d,
+               'name': name, 'size': int(size or 0), 'ts': int(time.time()),
+               'kind': kind, 'status': status, 'pct': int(pct), 'src': src}
+        if path:
+            rec['path'] = ctr_to_host(path) if str(path).startswith('/config') else path
+    line = (json.dumps(rec, ensure_ascii=False) + '\n').encode('utf-8')
+    try:
+        os.makedirs(CLIPSHARE, exist_ok=True)
+        with open(os.path.join(CLIPSHARE, 'transfers.jsonl'), 'ab') as f:
+            f.write(line)
+        return rec
+    except Exception:
+        pass
+    rc, out, err = sh_in('mkdir -p ' + shell_q(CLIPSHARE_CT) + ' && cat >> ' + shell_q(CLIPSHARE_CT + '/transfers.jsonl'),
+                         line, timeout=60)
+    if rc != 0:
+        log('transfer append failed: ' + (err or out)[:160])
+    return rec
+
+
+def transfers_read():
+    raw = None
+    hp = os.path.join(CLIPSHARE, 'transfers.jsonl')
+    try:
+        with open(hp, 'rb') as f:
+            f.seek(0, 2)
+            n = f.tell()
+            f.seek(max(0, n - 4 * 1024 * 1024))
+            raw = f.read()
+    except Exception:
+        raw = None
+    if raw is None:
+        try:
+            p = subprocess.run(['docker', 'exec', CONTAINER, 'bash', '-lc',
+                                'tail -n 500 /config/clipshare/transfers.jsonl 2>/dev/null'],
+                               capture_output=True, timeout=30)
+            raw = p.stdout or b''
+        except Exception:
+            raw = b''
+    items = []
+    for line in raw.decode('utf-8', 'replace').splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            rec = json.loads(line)
+        except Exception:
+            continue
+        if not isinstance(rec, dict):
+            continue
+        rec.setdefault('id', '')
+        rec.setdefault('dir', RELAY['dir'])
+        rec.setdefault('name', '')
+        rec.setdefault('size', 0)
+        rec.setdefault('ts', 0)
+        rec.setdefault('kind', '')
+        rec.setdefault('status', 'done')
+        rec.setdefault('pct', 100)
+        items.append(rec)
+    items = items[-TRANSFER_MAX:]
+    items.reverse()
+    return items
+
+
+def relay_usage(max_items=50):
+    """v5.7（小欧 / FR-D3 / AC-30）：中转目录占用统计——文件数 + 总字节 + 最近文件清单。
+    宿主直读优先（侧车 root 跑在宿主上，/config 挂载可读），失败降级 docker exec du/find。"""
+    d = RELAY['dir']
+    hp = ctr_to_host(d)
+    files_n = 0
+    total = 0
+    items = []
+    try:
+        for root, dirs, fns in os.walk(hp):
+            dirs.sort()
+            # v5.8（小欧 / D4）：outbox（另存为/导出待取区）不计入「占用」
+            dirs[:] = [x for x in dirs if not under_outbox(os.path.join(root, x))]
+            for fn in sorted(fns):
+                fp = os.path.join(root, fn)
+                try:
+                    st = os.stat(fp)
+                except Exception:
+                    continue
+                files_n += 1
+                total += int(st.st_size or 0)
+                if len(items) < int(max_items):
+                    items.append({'name': os.path.relpath(fp, hp).replace(os.sep, '/'),
+                                  'size': int(st.st_size or 0), 'mtime': int(st.st_mtime)})
+        items.sort(key=lambda x: -x['mtime'])
+        return {'ok': True, 'dir': d, 'hostdir': hp, 'files': files_n, 'bytes': total, 'items': items}
+    except Exception as ex:
+        log('relay usage host-read failed: ' + repr(ex))
+    # 降级：容器侧 du / find（v5.8（小欧 / D4）：与宿主直读同口径，排除 outbox）
+    rc, out, err = sh('du -sb --exclude=outbox ' + shell_q(d) + ' 2>/dev/null | cut -f1; find ' + shell_q(d) +
+                      ' -path ' + shell_q(outbox_ctr()) + ' -prune -o -type f -print 2>/dev/null | wc -l', timeout=60)
+    bytes_n, files_n = 0, 0
+    try:
+        lines = [x.strip() for x in (out or '').splitlines() if x.strip()]
+        if len(lines) >= 2:
+            bytes_n = int(lines[0])
+            files_n = int(lines[1])
+    except Exception:
+        pass
+    return {'ok': rc == 0, 'dir': d, 'hostdir': hp, 'files': files_n, 'bytes': bytes_n, 'items': [],
+            'reason': '' if rc == 0 else ((err or out or 'du failed')[:200])}
+
+
+def relay_clean(confirm=False):
+    """v5.7（小欧 / FR-D3 / AC-30）：一键清理中转目录——只删文件、保留目录骨架；
+    confirm=False 只做 dry-run 预览（将删多少），confirm=True 才真删（「清理需确认」服务端双保险）。
+    清理动作记一条 transfers（FR-F5：状态变化 UI 可见）。
+    v5.8（小欧 / D3/D4）：范围校验——只清理 /config/relay 子树内的中转目录（拒绝 DATA 根/任意 /config 路径），
+    且跳过 outbox（/config/relay/outbox 另存为/导出待取文件不删、空目录不收）。"""
+    d = RELAY['dir']
+    hp = ctr_to_host(d)
+    if not relay_dir_allowed(d):
+        return {'ok': False, 'reason': 'refuse: 中转目录必须在 /config/relay 子树内（当前：' + str(d) + '）'}
+    if not hp or os.path.normpath(hp) == os.path.normpath(DATA):
+        return {'ok': False, 'reason': 'refuse to clean relay root'}
+    if under_outbox(hp):
+        return {'ok': False, 'reason': 'refuse to clean outbox'}
+    victims = []
+    removed = 0
+    freed = 0
+    skipped = 0
+    try:
+        if not os.path.isdir(hp):
+            return {'ok': True, 'dir': d, 'hostdir': hp, 'removed': 0, 'freed': 0, 'files': 0, 'bytes': 0, 'dry': not confirm}
+        for root, dirs, fns in os.walk(hp):
+            dirs.sort()
+            # v5.8（小欧 / D4）：outbox 子树整体跳过（不删文件、不动目录）
+            dirs[:] = [x for x in dirs if not under_outbox(os.path.join(root, x))]
+            for fn in sorted(fns):
+                fp = os.path.join(root, fn)
+                try:
+                    sz = os.path.getsize(fp)
+                except Exception:
+                    sz = 0
+                victims.append((fp, sz))
+        usage_n = len(victims)
+        usage_b = sum(x[1] for x in victims)
+        if not confirm:
+            return {'ok': True, 'dir': d, 'hostdir': hp, 'dry': True,
+                    'files': usage_n, 'bytes': usage_b, 'removed': 0, 'freed': 0, 'keptOutbox': True}
+        for fp, sz in victims:
+            if under_outbox(fp):
+                skipped += 1
+                continue
+            try:
+                os.remove(fp)
+                removed += 1
+                freed += sz
+            except Exception as ex:
+                log('relay clean remove failed ' + fp + ': ' + repr(ex))
+        # 清掉空子目录（保留中转根目录本身；outbox 子树不收）
+        for root, dirs, fns in os.walk(hp, topdown=False):
+            if os.path.normpath(root) == os.path.normpath(hp):
+                continue
+            if under_outbox(root):
+                continue
+            try:
+                if not os.listdir(root):
+                    os.rmdir(root)
+            except Exception:
+                pass
+        msg = '中转目录清理（%d 个文件 / %s）' % (removed, fmt_size(freed))
+        transfer_append('clean', msg, freed, d, status='done', pct=100, src='panel', path=d)
+        log('relay clean: ' + d + ' removed %d files / %d bytes (outbox kept %d)' % (removed, freed, skipped))
+        return {'ok': True, 'dir': d, 'hostdir': hp, 'dry': False,
+                'files': usage_n, 'bytes': usage_b, 'removed': removed, 'freed': freed,
+                'skippedOutbox': skipped, 'keptOutbox': True}
+    except Exception as ex:
+        log('relay clean failed: ' + repr(ex))
+        return {'ok': False, 'reason': str(ex)[:200], 'removed': removed, 'freed': freed}
+
+
+def fmt_size(n):
+    n = int(n or 0)
+    if n >= 1073741824:
+        return '%.1f GB' % (n / 1073741824.0)
+    if n >= 1048576:
+        return '%.1f MB' % (n / 1048576.0)
+    if n >= 1024:
+        return '%d KB' % (n // 1024)
+    return '%d B' % n
+
+
+def _read_container_path(ctpath):
+    if not ctpath or not ctpath.startswith('/config/'):
+        return None
+    hp = ctr_to_host(ctpath)
+    try:
+        with open(hp, 'rb') as f:
+            return f.read()
+    except Exception:
+        return ctr_cat(ctpath)
+
+
+def _ct_norm(p):
+    p = (p or '').strip()
+    if not p or '\x00' in p:
+        return ''
+    if p.startswith(DATA):
+        p = '/config' + p[len(DATA):]
+    try:
+        return os.path.normpath(p)
+    except Exception:
+        return ''
+
+
+def _in_dir(ct, base):
+    if not ct or not base:
+        return False
+    ct = os.path.normpath(ct)
+    base = os.path.normpath(base)
+    return ct == base or ct.startswith(base + '/')
+
+
+def clip_file_allowed(ctpath):
+    """P2-1：/api/clip/file 只允许读「当前剪贴板文件清单」以及中转目录 / clipshare 内的文件，
+    拒绝 /config/xwechat_files 等其它数据卷路径（避免聊天库被局域网任意页面直接下载）。"""
+    ct = _ct_norm(ctpath)
+    if not ct or not ct.startswith('/config/'):
+        return ''
+    if _in_dir(ct, CLIPSHARE_CT) or _in_dir(ct, RELAY['dir']):
+        return ct
+    try:
+        for p in clip_paths():
+            if _ct_norm(p) == ct:
+                return ct
+    except Exception:
+        pass
+    return ''
+
+
+def _origin_allowed(origin, host_hdr):
+    """CORS 收紧：只放行同主机 / 本机 / Electron 本地页的 Origin。"""
+    o = (origin or '').strip().lower()
+    if not o:
+        return False
+    if o == 'null' or o.startswith(('file://', 'app://', 'electron://', 'chrome-extension://')):
+        return True
+    try:
+        oh = (urllib.parse.urlsplit(origin).hostname or '').lower()
+    except Exception:
+        oh = ''
+    hh = (host_hdr or '').split(':')[0].strip('[]').lower()
+    if oh and hh and oh == hh:
+        return True
+    return oh in ('127.0.0.1', 'localhost', '::1')
+
+
+def activate_wx():
+    w = wx_win()
+    if not w:
+        return False, ''
+    wid = w[1]
+    sh('wmctrl -i -a ' + wid + ' ; sleep 0.5', timeout=30)
+    return True, wid
+
+
+def clip_set_text(text):
+    data = text.encode('utf-8')
+    cmd = ('mkdir -p /tmp && base64 -d > /tmp/fnos-clip-text.txt && '
+           'xclip -selection clipboard -t UTF8_STRING -i < /tmp/fnos-clip-text.txt && '
+           'sleep 0.2 ; rm -f /tmp/fnos-clip-text.txt')
+    return sh_in(cmd, base64.b64encode(data), timeout=60)
+
+
+def clip_set_image(png):
+    cmd = ('mkdir -p /tmp && base64 -d > /tmp/fnos-clip-image.png && '
+           'xclip -selection clipboard -t image/png -i < /tmp/fnos-clip-image.png && '
+           'sleep 0.2 ; rm -f /tmp/fnos-clip-image.png')
+    return sh_in(cmd, base64.b64encode(png), timeout=120)
+
+
+def clip_paste(text=None, png=None):
+    ok, wid = activate_wx()
+    if not ok:
+        return 409, {'ok': False, 'reason': '没找到微信窗口，请先登录微信'}
+    if png is not None:
+        h = sha1_bytes(png)
+        clip_echo_hash(h)          # 必须先记回声再写 xclip，否则采样线程可能抢在中间把新内容当「用户复制」
+        time.sleep(0.05)
+        rc, out, err = clip_set_image(png)
+    else:
+        text = text or ''
+        h = sha1_text(text)
+        clip_echo_hash(h)
+        time.sleep(0.05)
+        rc, out, err = clip_set_text(text)
+    if rc != 0:
+        log('clip paste write failed: ' + (err or out)[:200])
+        return 502, {'ok': False, 'reason': '写容器剪贴板失败', 'detail': (err or out)[:300]}
+    time.sleep(0.15)
+    sh('xdotool key --clearmodifiers ctrl+v', timeout=30)
+    log('clip: pasted ' + ('image ' + str(len(png)) + 'B' if png is not None else 'text ' + str(len(text)) + 'ch') + ' -> ' + wid)
+    return 200, {'ok': True, 'hash': h, 'seq': clip_state()['seq']}
+
+
+def clipwatch_src():
+    here = os.path.dirname(os.path.abspath(__file__))
+    return os.path.normpath(os.path.join(here, '..', 'vm', 'clipwatch.sh'))
+
+
+def clipwatch_start():
+    src = clipwatch_src()
+    try:
+        with open(src, 'rb') as f:
+            data = f.read()
+    except Exception as ex:
+        WATCH['ok'] = False
+        WATCH['msg'] = 'clipwatch.sh 不存在: ' + repr(ex)
+        return False
+    if not put_container_file('/config/clipwatch.sh', data):
+        WATCH['ok'] = False
+        WATCH['msg'] = '复制 clipwatch.sh 失败'
+        return False
+    sh('chmod +x /config/clipwatch.sh 2>/dev/null; true', timeout=20)
+    try:
+        # clipwatch.sh 自带 flock 单实例：重复拉起时新进程会立刻退出，不会双采
+        p = subprocess.run(['docker', 'exec', '-d', CONTAINER, 'bash', '/config/clipwatch.sh'],
+                           capture_output=True, text=True, timeout=30)
+        ok = p.returncode == 0
+        WATCH['ok'] = ok
+        WATCH['msg'] = (p.stderr or '').strip()[:200] if not ok else 'running'
+    except Exception as ex:
+        WATCH['ok'] = False
+        WATCH['msg'] = repr(ex)
+        ok = False
+    WATCH['ts'] = time.time()
+    return ok
+
+
+def clipwatch_loop():
+    time.sleep(2.0)
+    while True:
+        try:
+            if CLIPWATCH_ENABLED:
+                relay_ensure()
+                clipwatch_start()
+        except Exception as ex:
+            log('clipwatch_loop: ' + repr(ex))
+        time.sleep(30)
+
+
+class H(BaseHTTPRequestHandler):
+    server_version = "wxsidecar/5.4.0"
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, fmt, *args):
+        return
+
+    def _send(self, code, obj, ctype="application/json; charset=utf-8", extra=None):
+        if isinstance(obj, bytes):
+            body = obj
+        else:
+            body = json.dumps(obj, ensure_ascii=False).encode('utf-8')
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        # P2-1：CORS 从 * 收紧到「同主机 / 本机 / Electron 本地页」；无 Origin 的非浏览器调用保持 * 兼容
+        _origin = self.headers.get("Origin") if getattr(self, "headers", None) else None
+        if _origin:
+            self.send_header("Vary", "Origin")
+            if _origin_allowed(_origin, self.headers.get("Host")):
+                self.send_header("Access-Control-Allow-Origin", _origin)
+        else:
+            self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Token")
+        for k, v in (extra or {}).items():
+            self.send_header(k, v)
+        self.end_headers()
+        try:
+            self.wfile.write(body)
+        except Exception:
+            pass
+
+    def _token_ok(self):
+        tok = _load_sidecar_token()
+        if not tok:
+            return True
+        qs = self.path.split("?", 1)[1] if "?" in self.path else ""
+        given = self.headers.get("X-Token") or qs_get(qs, "t")
+        return bool(given) and given == tok
+
+    def do_OPTIONS(self):
+        self._send(200, {"ok": True})
+
+    def do_GET(self):
+        p = self.path.split("?")[0]
+        q = self.path.split("?", 1)[1] if "?" in self.path else ""
+        if p != "/health" and not self._token_ok():
+            self._send(401, {"ok": False, "reason": "unauthorized"})
+            return
+        try:
+            if p == "/health":
+                self._send(200, {"ok": True, "port": PORT, "tls": TLS_PORT, "data": DATA, "api": API, "container": CONTAINER, "up": int(time.time() - START)})
+            elif p == "/api/popup/status":
+                self._send(200, {'ok': True, 'stats': SWEEP_STATS, 'seen': list(SWEEP_SEEN.keys()), 'probe': sweep_once()})
+            elif p == "/api/bubbles":
+                self._send(200, bubbles_list())
+            elif p == "/api/msgfile":
+                nm = qs_get(q, "name")
+                hit = msgfile_find(nm)
+                if not hit:
+                    self._send(404, {"ok": False, "reason": "not found", "name": nm})
+                else:
+                    _mt, fp, sz = hit
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/octet-stream")
+                    self.send_header("Content-Length", str(sz))
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("Access-Control-Allow-Origin", "*")
+                    self.send_header("Content-Disposition", "attachment; filename*=UTF-8''" + urllib.parse.quote(os.path.basename(fp)))
+                    self.end_headers()
+                    try:
+                        with open(fp, 'rb') as f:
+                            while True:
+                                chunk = f.read(1 << 20)
+                                if not chunk:
+                                    break
+                                self.wfile.write(chunk)
+                        log('msgfile: sent ' + str(os.path.basename(fp)) + ' ' + str(sz) + 'B')
+                    except Exception as ex:
+                        log('msgfile: stream failed ' + repr(ex))
+            elif p == "/api/dlq/file":
+                iid = qs_get(q, "id")
+                it = None
+                with SAVE_LOCK:
+                    for x in SAVE['pending']:
+                        if x.get('id') == iid or x.get('name') == iid:
+                            it = dict(x)
+                            break
+                if not it:
+                    self._send(404, {"ok": False, "reason": "no such item"})
+                else:
+                    fp = it.get('path') or ''
+                    try:
+                        sz = os.path.getsize(fp)
+                    except Exception:
+                        sz = 0
+                    if not sz:
+                        self._send(404, {"ok": False, "reason": "gone"})
+                    else:
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/octet-stream")
+                        self.send_header("Content-Length", str(sz))
+                        self.send_header("Cache-Control", "no-store")
+                        self.send_header("Access-Control-Allow-Origin", "*")
+                        self.send_header("Content-Disposition", "attachment; filename*=UTF-8''" + urllib.parse.quote(it.get('name') or 'file'))
+                        self.end_headers()
+                        try:
+                            with open(fp, 'rb') as f:
+                                while True:
+                                    chunk = f.read(1 << 20)
+                                    if not chunk:
+                                        break
+                                    self.wfile.write(chunk)
+                        except Exception as ex:
+                            log('save: serve failed ' + repr(ex))
+            elif p == "/api/dlq":
+                with SAVE_LOCK:
+                    items = [dict(x) for x in SAVE['pending']]
+                self._send(200, {"ok": True, "items": items, "dir": SAVE['dir'], "host": ctr_to_host(SAVE['dir'])})
+            elif p in ("/api/send/job", "/api/drop/job"):
+                self._send(200, {"ok": True, "job": job_dict()})
+            elif p == "/api/handoff":
+                self._send(200, {"ok": True, "items": hoff_items()})
+            elif p == "/api/handoff/file":
+                iid = qs_get(q, "id")
+                it = hoff_peek(iid)
+                if not it:
+                    self._send(404, {"ok": False, "reason": "no such item"})
+                else:
+                    try:
+                        raw = hoff_read(it)
+                        self._send(200, raw, ctype="application/octet-stream",
+                                   extra={"Content-Disposition": "attachment; filename*=UTF-8''" + urllib.parse.quote(it["name"])})
+                        hoff_drop(iid)   # 发完才出队：客户端下载失败可以重试
+                        log("handoff: delivered " + it["name"] + " (" + str(len(raw)) + " bytes)")
+                    except Exception as ex:
+                        self._send(500, {"ok": False, "error": str(ex)})
+            elif p in ("/api/clip/state", "/api/clip/meta"):
+                st = clip_state()
+                if p == "/api/clip/meta":
+                    # v5.3 旧前端只认顶层 hash；顺手带上，兼容图片轮询降级
+                    self._send(200, {"ok": True, "hash": st.get("hash") or "", "kind": st.get("kind") or "none",
+                                     "seq": st.get("seq") or 0, "state": st, "watch": WATCH})
+                else:
+                    st["watch"] = WATCH.get("ok")
+                    self._send(200, st)
+            elif p == "/api/clip/pull":
+                self._send(200, clip_pull(qs_get(q, "seq")))
+            elif p == "/api/clip/image":
+                st = clip_state()
+                raw = clipshare_read("data.png") if st["kind"] == "image" else None
+                if raw:
+                    self._send(200, raw, ctype=st.get("mime") or "image/png")
+                else:
+                    self._send(404, {"ok": False, "reason": "no image"})
+            elif p == "/api/relay/config":
+                self._send(200, {"ok": True, "dir": RELAY["dir"], "hostdir": ctr_to_host(RELAY["dir"])})
+            elif p == "/api/transfers":
+                self._send(200, {"ok": True, "items": transfers_read()})
+            elif p == "/api/relay/usage":
+                # v5.7（小欧 / FR-D3 / AC-30）：中转目录占用
+                try:
+                    mx = int(qs_get(q, "max") or 50)
+                except Exception:
+                    mx = 50
+                self._send(200, relay_usage(mx))
+            elif p == "/api/clip/file":
+                path = qs_get(q, "path")
+                idx = qs_get(q, "i")
+                if idx and not path:
+                    cps = clip_paths()
+                    try:
+                        path = cps[int(idx)]
+                    except Exception:
+                        path = ""
+                if not path:
+                    self._send(404, {"ok": False, "reason": "no such clip file"})
+                else:
+                    ct = _ct_norm(path if path.startswith("/config") else host_to_ctr(path))
+                    safe = clip_file_allowed(ct)
+                    if not safe:
+                        log("clip/file denied: " + ct)
+                        self._send(403, {"ok": False, "reason": "path outside clipboard/relay allowlist", "path": ct})
+                    else:
+                        raw = _read_container_path(safe)
+                        if raw is None:
+                            self._send(404, {"ok": False, "reason": "file not readable: " + safe})
+                        else:
+                            self._send(200, raw, ctype="application/octet-stream",
+                                       extra={"Content-Disposition": "attachment; filename*=UTF-8''" + urllib.parse.quote(os.path.basename(safe))})
+            elif p == "/api/relay/file":
+                d = RELAY["dir"]
+                target = qs_get(q, "path") or (d + "/" + qs_get(q, "name"))
+                if target.startswith(DATA):
+                    target = host_to_ctr(target)
+                target = os.path.normpath(target)
+                if not target.startswith(d + "/"):
+                    self._send(403, {"ok": False, "reason": "outside relay dir"})
+                else:
+                    raw = _read_container_path(target)
+                    if raw is None:
+                        self._send(404, {"ok": False, "reason": "no such relay file"})
+                    else:
+                        self._send(200, raw, ctype="application/octet-stream",
+                                   extra={"Content-Disposition": "attachment; filename*=UTF-8''" + urllib.parse.quote(os.path.basename(target))})
+            elif p == "/api/pick":
+                self._send(200, {"ok": True, "pending": bool(PICK['pending']), "age": round(time.time() - PICK['ts'], 1) if PICK['ts'] else 0, "dialogs": len(dialog_ids())})
+            elif p == "/api/pickfile":
+                self._send(200, {"ok": True, "pending": False})
+            elif p == "/api/win":
+                act = qs_get(q, "act")
+                wins = pelorus_windows()
+                if act == "restore":
+                    for w in wins:
+                        if (w.get("app_id") or "").lower() == "wechat":
+                            try:
+                                api_post("/api/pelorus/tool", {"name": "window", "arguments": {"window": w.get("id"), "action": "restore"}})
+                            except Exception:
+                                pass
+                            break
+                self._send(200, {"ok": True, "windows": len(wins)})
+            elif p.startswith("/api/a11y/"):
+                sub = p[len("/api/a11y"):]
+                if q:
+                    sub = sub + "?" + q
+                raw = urllib.request.urlopen(API + "/api/pelorus" + sub, timeout=40).read()
+                self._send(200, raw)
+            else:
+                self._send(404, {"ok": False, "error": "not found"})
+        except Exception as ex:
+            log("GET " + self.path + " failed: " + repr(ex))
+            self._send(500, {"ok": False, "error": str(ex)})
+
+    # ---------- v5.8（小欧 / D8 / D9）：/api/upload 流式落盘 + 大文件强制走中转 ----------
+    def recv_upload_body(self, ctype, q, ln, tmpdir):
+        """流式接收上传体到 tmpdir/.up-*（只留 O(64KB) 缓冲，请求体不整体进内存，D8）。
+        支持 multipart（单文件 part，与 parse_multipart 取第一个文件的口径一致）与 raw（?name=）。
+        返回 (name, tmppath, size)。"""
+        name = ''
+        m = re.search(r'boundary=([^;]+)', ctype or '')
+        try:
+            os.makedirs(tmpdir, exist_ok=True)
+        except Exception:
+            pass
+        tmp = os.path.join(tmpdir, '.up-' + str(int(time.time() * 1000)) + '-' + str(os.getpid()))
+        size = 0
+        consumed = 0
+        f = open(tmp, 'wb')
+        try:
+            if not m:
+                name = clean_name(qs_get(q, 'name'))
+                while consumed < ln:
+                    chunk = self.rfile.read(min(1 << 20, ln - consumed))
+                    if not chunk:
+                        break
+                    consumed += len(chunk)
+                    f.write(chunk)
+                    size += len(chunk)
+            else:
+                b = ('--' + m.group(1).strip().strip(chr(34))).encode('utf-8')
+                # ① 第一个 part 头（到 \r\n\r\n）→ filename
+                buf = b''
+                while b'\r\n\r\n' not in buf and len(buf) < 65536 and consumed < ln:
+                    chunk = self.rfile.read(min(4096, ln - consumed))
+                    if not chunk:
+                        break
+                    consumed += len(chunk)
+                    buf += chunk
+                head, sep, rest = buf.partition(b'\r\n\r\n')
+                if not sep:
+                    raise ValueError('bad multipart header')
+                mm = re.search(rb'filename="?([^"\r\n;]*)', head)
+                if not mm:
+                    raise ValueError('missing filename in multipart')
+                name = clean_name(mm.group(1).decode('utf-8', 'replace'))
+                # ② 流式写 part 体，遇 \r\n--boundary 结束（尾部留 len(b)+2 字节作匹配窗口）
+                marker = b'\r\n' + b
+                win = len(marker)
+                pending = rest
+                done = False
+                while not done:
+                    idx = pending.find(marker)
+                    if idx >= 0:
+                        f.write(pending[:idx])
+                        size += idx
+                        done = True
+                        break
+                    if len(pending) > win:
+                        cut = len(pending) - win
+                        f.write(pending[:cut])
+                        size += cut
+                        pending = pending[cut:]
+                    if consumed >= ln:
+                        break
+                    chunk = self.rfile.read(min(1 << 20, ln - consumed))
+                    if not chunk:
+                        break
+                    consumed += len(chunk)
+                    pending += chunk
+                if not done:
+                    f.write(pending)
+                    size += len(pending)
+            f.close()
+        except Exception:
+            try:
+                f.close()
+            except Exception:
+                pass
+            try:
+                os.remove(tmp)
+            except Exception:
+                pass
+            raise
+        # 丢掉本请求剩余字节（边界尾巴 / 多余 part），保持连接可复用
+        while consumed < ln:
+            chunk = self.rfile.read(min(1 << 20, ln - consumed))
+            if not chunk:
+                break
+            consumed += len(chunk)
+        return name, tmp, size
+
+    def do_upload_stream(self, q, ln):
+        """v5.8（小欧 / D8/D9）：/api/upload 流式分支。
+        ≥ WX_RELAY_BIG_MB（默认 20MB）的大文件「强制走中转」（FR-D4）：先落中转目录（经中转，
+        同名加时间戳后缀），再复制到 /config/Desktop 作发送源（/api/send 只认 Desktop），
+        transfers 记录真实中转路径——上行不再是「直传 Desktop + 事后补抄」。"""
+        ctype = self.headers.get("Content-Type") or ""
+        # v5.9（小欧 / N4）：走不走中转不再按 Content-Length 判——multipart 头尾几百字节会把
+        # 20MB 临界文件顶过线，且回执口径「≥阈值」与旧代码 `>` 不一致。收完一律按「实际文件字节」
+        # size 判定（口径统一 ≥ RELAY_BIG_MB）。Content-Length 只用来选暂存目录：真大文件的 ln
+        # 必然 > 阈值（不会漏），临界带文件先落 Desktop 暂存，收完按真实体量再 os.replace 进中转。
+        relay_ok = relay_ensure()
+        dhost = ctr_to_host(RELAY['dir'])
+        pre_big = ln > RELAY_BIG_MB * 1024 * 1024
+        if pre_big and not relay_ok:
+            self._send(500, {"ok": False, "reason": "中转目录不可用，无法接收大文件（≥%dMB）" % RELAY_BIG_MB})
+            return
+        tmpdir = dhost if (pre_big and relay_ok) else DESKTOP
+        set_job(stage="upload", pct=4, msg="正在接收文件（流式）", ok=None, name="", step="upload stream " + str(ln))
+        name, tmp, size = self.recv_upload_body(ctype, q, ln, tmpdir)
+        if not name or size <= 0:
+            try:
+                os.remove(tmp)
+            except Exception:
+                pass
+            self._send(400, {"ok": False, "reason": "empty file" if name else "missing file name"})
+            return
+        set_job(stage="upload", pct=40, msg="已收到 " + name + "（" + str(size) + " 字节）", ok=None, name=name, step="upload " + str(size))
+        big = size >= RELAY_BIG_MB * 1024 * 1024   # v5.9（N4）：体量判断（实际文件字节，≥阈值强制走中转）
+        if big and not relay_ok:
+            try:
+                os.remove(tmp)
+            except Exception:
+                pass
+            self._send(500, {"ok": False, "reason": "中转目录不可用，无法接收大文件（≥%dMB）" % RELAY_BIG_MB})
+            return
+        if big:
+            stem, ext = os.path.splitext(name)
+            final = os.path.join(dhost, name)
+            if os.path.exists(final):
+                final = os.path.join(dhost, stem + '-' + time.strftime('%Y%m%d-%H%M%S') + ext)
+            os.replace(tmp, final)
+            dst = os.path.join(DESKTOP, name)
+            if not host_copy(final, dst):
+                self._send(500, {"ok": False, "reason": "大文件已进中转目录，但复制到发送暂存失败"})
+                return
+            save_perms(name)
+            hoff_note_upload(name, size)
+            transfer_append('out', name, size, RELAY['dir'], status='done', pct=100, src='local', path=final)
+            log('upload big via relay: ' + final + ' -> ' + dst)
+            self._send(200, {"ok": True, "name": name, "size": size, "relay": RELAY['dir'],
+                             "viaRelay": True, "thresholdMB": RELAY_BIG_MB, "relayPath": host_to_ctr(final)})
+        else:
+            dst = os.path.join(DESKTOP, name)
+            os.replace(tmp, dst)
+            save_perms(name)
+            hoff_note_upload(name, size)
+            # 小文件仍异步补一份中转副本（不阻塞回执），transfers 随后补记
+            threading.Thread(target=relay_ingest, args=("/config/Desktop/" + name, name),
+                             kwargs={"kind": "out", "size": size, "src": "local", "path": "/config/Desktop/" + name},
+                             daemon=True).start()
+            self._send(200, {"ok": True, "name": name, "size": size, "relay": RELAY['dir'],
+                             "viaRelay": False, "thresholdMB": RELAY_BIG_MB})
+
+    def do_POST(self):
+        p = self.path.split("?")[0]
+        q = self.path.split("?", 1)[1] if "?" in self.path else ""
+        ln = int(self.headers.get("Content-Length") or 0)
+        # v5.8（小欧 / D8）：大上传不整块读进内存——超过 WX_UPLOAD_MEM_MAX 直接走流式落盘分支
+        if p == "/api/upload" and ln > UPLOAD_MEM_MAX:
+            if not self._token_ok():
+                self._send(401, {"ok": False, "reason": "unauthorized"})
+                return
+            try:
+                self.do_upload_stream(q, ln)
+            except Exception as ex:
+                log("POST /api/upload stream failed: " + repr(ex))
+                self._send(500, {"ok": False, "reason": str(ex)[:200]})
+            return
+        body = self.rfile.read(ln) if ln else b""
+        if not self._token_ok():
+            self._send(401, {"ok": False, "reason": "unauthorized"})
+            return
+        try:
+            if p.startswith("/api/a11y/"):
+                sub = p[len("/api/a11y"):]
+                req = urllib.request.Request(API + "/api/pelorus" + sub, data=body, headers={"Content-Type": "application/json"})
+                with urllib.request.urlopen(req, timeout=120) as r:
+                    self._send(200, r.read())
+            elif p == "/api/pick/cancel":
+                PICK['pending'] = False
+                closed = dismiss_dialogs()
+                log('pick: cancel requested, dialogs closed=' + str(closed))
+                self._send(200, {"ok": True, "closed": closed})
+            elif p == "/api/bubble/drag":
+                try:
+                    breq = json.loads(body.decode("utf-8", "replace") or "{}")
+                except Exception:
+                    breq = {}
+                bx = breq.get("x")
+                by = breq.get("y")
+                if bx is None or by is None:
+                    self._send(400, {"ok": False, "reason": "need x,y"})
+                else:
+                    self._send(200, bubble_save(bx, by))
+            elif p == "/api/dlq/done":
+                try:
+                    preq = json.loads(body.decode("utf-8", "replace") or "{}")
+                except Exception:
+                    preq = {}
+                iid = str(preq.get("id") or qs_get(q, "id") or "")
+                hit = None
+                with SAVE_LOCK:
+                    for x in list(SAVE['pending']):
+                        if x.get('id') == iid or x.get('name') == iid:
+                            SAVE['pending'].remove(x)
+                            hit = x
+                            break
+                if hit:
+                    try:
+                        os.remove(hit['path'])
+                    except Exception:
+                        pass
+                    log('save: done ' + hit['name'])
+                self._send(200, {"ok": True, "done": bool(hit)})
+            elif p == "/api/upload":
+                name, data = parse_multipart(body, self.headers.get("Content-Type") or "")
+                if data is None:
+                    name = qs_get(q, "name")
+                    data = body
+                name = clean_name(name)
+                if not data:
+                    self._send(400, {"ok": False, "reason": "empty file"})
+                    return
+                set_job(stage="upload", pct=6, msg="已收到 " + name + "（" + str(len(data)) + " 字节）", ok=None, name=name, step="upload " + str(len(data)))
+                save_to_desktop(name, data)
+                hoff_note_upload(name, len(data))
+                # 中转副本异步做：不阻塞上传回执（大文件 cp 可能几秒），transfers 里会补记
+                threading.Thread(target=relay_ingest, args=("/config/Desktop/" + name, name),
+                                 kwargs={"kind": "out", "size": len(data), "src": "local", "path": "/config/Desktop/" + name},
+                                 daemon=True).start()
+                self._send(200, {"ok": True, "name": name, "size": len(data), "relay": RELAY["dir"],
+                                 "viaRelay": False, "thresholdMB": RELAY_BIG_MB})
+            elif p == "/api/send":
+                name = clean_name(qs_get(q, "name") or qs_get(q, "path"))
+                if not name:
+                    self._send(400, {"ok": False, "reason": "missing name"})
+                    return
+                if not os.path.exists(os.path.join(DESKTOP, name)):
+                    self._send(404, {"ok": False, "reason": "file not in desktop: " + name})
+                    return
+                ok = send_file(name)
+                self._send(200 if ok else 502, {"ok": bool(ok), "name": name, "job": job_dict()})
+            elif p == "/api/clip/probe":
+                try:
+                    info = json.loads(body.decode("utf-8", "replace") or "{}")
+                except Exception:
+                    info = {"raw": body[:400].decode("utf-8", "replace")}
+                log("clip-probe " + json.dumps(info, ensure_ascii=False)[:600])
+                self._send(200, {"ok": True})
+            elif p == "/api/clip/text":
+                text = None
+                ct = self.headers.get("Content-Type") or ""
+                if "application/json" in ct:
+                    try:
+                        obj = json.loads(body.decode("utf-8", "replace") or "{}")
+                        if isinstance(obj, dict) and isinstance(obj.get("text"), str):
+                            text = obj.get("text")
+                    except Exception:
+                        text = None
+                if text is None:
+                    text = body.decode("utf-8", "replace")
+                if not text:
+                    self._send(400, {"ok": False, "reason": "missing text"})
+                    return
+                if len(text.encode("utf-8")) > CLIP_MAX_MB * 1024 * 1024:
+                    self._send(413, {"ok": False, "reason": "text too large"})
+                    return
+                code, res = clip_paste(text=text)
+                self._send(code, res)
+            elif p == "/api/clip/image":
+                if not body:
+                    self._send(400, {"ok": False, "reason": "empty body"})
+                    return
+                if len(body) > CLIP_MAX_MB * 1024 * 1024:
+                    self._send(413, {"ok": False, "reason": "image too large"})
+                    return
+                if not body.startswith(b"\x89PNG\r\n\x1a\n"):
+                    self._send(415, {"ok": False, "reason": "body must be raw png bytes"})
+                    return
+                nm = clean_name(qs_get(q, "name") or time.strftime("clip-%Y%m%d-%H%M%S.png"))
+                code, res = clip_paste(png=body)
+                res["name"] = nm
+                self._send(code, res)
+            elif p == "/api/relay/config":
+                try:
+                    obj = json.loads(body.decode("utf-8", "replace") or "{}")
+                except Exception:
+                    obj = {}
+                nd = norm_relay_dir(obj.get("dir") if isinstance(obj, dict) else "")
+                if not nd:
+                    self._send(400, {"ok": False, "reason": "目录必须是容器内 /config 下的路径"})
+                    return
+                # v5.8（小欧 / D10）：去掉 `; true` —— mkdir 真失败（磁盘满/权限）不再假成功切目录
+                rc, out, err = sh("mkdir -p " + shell_q(nd) + " && { chmod 777 " + shell_q(nd) + " 2>/dev/null || true; }", timeout=30)
+                if rc != 0:
+                    self._send(500, {"ok": False, "reason": "创建目录失败", "detail": (err or out)[:200]})
+                    return
+                RELAY["dir"] = nd
+                relay_save()
+                log("relay: dir=" + nd)
+                self._send(200, {"ok": True, "dir": nd, "hostdir": ctr_to_host(nd)})
+            elif p == "/api/relay/clean":
+                # v5.7（小欧 / FR-D3 / AC-30）：一键清理（confirm:false=预览，true=真删）
+                try:
+                    obj = json.loads(body.decode("utf-8", "replace") or "{}")
+                except Exception:
+                    obj = {}
+                confirm = bool(obj.get("confirm")) if isinstance(obj, dict) else False
+                self._send(200, relay_clean(confirm))
+            elif p == "/api/pickfile/ack":
+                self._send(200, {"ok": True})
+            else:
+                self._send(404, {"ok": False, "error": "not found"})
+        except Exception as ex:
+            log("POST " + self.path + " failed: " + repr(ex))
+            self._send(500, {"ok": False, "error": str(ex)})
+
+
+def ensure_cert():
+    cert = os.path.join(RUN, "sidecar-cert.pem")
+    key = os.path.join(RUN, "sidecar-key.pem")
+    if os.path.exists(cert) and os.path.exists(key):
+        return cert, key
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", key, "-out", cert, "-days", "3650", "-subj", "/CN=wechat-lx"], capture_output=True, timeout=120)
+    return cert, key
+
+
+def serve_tls():
+    try:
+        cert, key = ensure_cert()
+        if not (os.path.exists(cert) and os.path.exists(key)):
+            log("tls: no cert, https port disabled")
+            return
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.load_cert_chain(cert, key)
+        srv = ThreadingHTTPServer(("0.0.0.0", TLS_PORT), H)
+        srv.daemon_threads = True
+        srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
+        log("sidecar https on " + str(TLS_PORT))
+        srv.serve_forever()
+    except Exception as ex:
+        log("tls server failed: " + repr(ex))
+
+
+def main():
+    log("sidecar listening on " + str(PORT) + " -> api " + API + " container " + CONTAINER)
+    try:
+        relay_load()
+        relay_ensure()
+        log("relay: " + RELAY["dir"] + " (host " + ctr_to_host(RELAY["dir"]) + ")")
+    except Exception as ex:
+        log("relay init failed: " + repr(ex))
+    threading.Thread(target=clipwatch_loop, daemon=True).start()
+    threading.Thread(target=serve_tls, daemon=True).start()
+    threading.Thread(target=pick_watch, daemon=True).start()
+    threading.Thread(target=hoff_loop, daemon=True).start()
+    threading.Thread(target=save_watch, daemon=True).start()
+    threading.Thread(target=bubbles_bg, daemon=True).start()
+    threading.Thread(target=sweep_loop, daemon=True).start()
+    srv = ThreadingHTTPServer(("0.0.0.0", PORT), H)
+    srv.daemon_threads = True
+    srv.serve_forever()
+
+
+if __name__ == "__main__":
+    main()

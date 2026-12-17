@@ -1,0 +1,13 @@
+{
+    ".url": {
+        "wechat.Application": {
+            "title": "微信",
+            "icon": "images/icon_{0}.png",
+            "type": "url",
+            "protocol": "http",
+            "port": "${wizard_port}",
+            "url": "/",
+            "allUsers": true
+        }
+    }
+}

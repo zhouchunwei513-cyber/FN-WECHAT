@@ -1,0 +1,252 @@
+#!/bin/bash
+# wechat-lx 主控脚本 v5.0.0 —— 官方 Linux 微信 + Selkies 网页
+# 首次启用：若尚未安装微信镜像，则起安装向导（在线下载 / 导入 Linux 微信安装包）
+set -o pipefail
+
+SELF_DIR="$(cd "$(dirname "$0")/.." 2>/dev/null && pwd -P)"
+APPDEST="${TRIM_APPDEST:-}"
+[ -n "$APPDEST" ] || APPDEST="$SELF_DIR/target"
+PKGVAR="${TRIM_PKGVAR:-}"
+[ -n "$PKGVAR" ] || PKGVAR="$SELF_DIR/var"
+PORT="${wizard_port:-}"
+[ -n "$PORT" ] || PORT="${TRIM_SERVICE_PORT:-}"
+[ -n "$PORT" ] || PORT=6080
+DATA="${wizard_data_dir:-}"
+[ -n "$DATA" ] || DATA="$PKGVAR/data"
+HTTPS_PORT=$((PORT + 1))
+SIDE_PORT=$((PORT + 2))
+API_PORT=$((PORT + 3))
+
+IMAGE_BASE=wechat-selkies:latest
+IMAGE_LOCAL=fn-wechat-lx:5.0.0
+CONTAINER=wechat-lx
+LOG="$PKGVAR/info.log"
+RUN="$PKGVAR/run"
+ENTRY_FILE="$RUN/wechat-container-start"
+PY="$(command -v python3 || echo /usr/bin/python3)"
+mkdir -p "$PKGVAR" "$RUN" 2>/dev/null
+mkdir -p "$DATA" 2>/dev/null
+
+log(){ echo "[$(date +%F\ %T)] $*" >> "$LOG"; }
+
+log "main invoked: arg=${1:-start}"
+[ "${1:-start}" = "status" ] || log "env: $(env | grep -E "^[ ]*(TRIM_[A-Z_]+|wizard_[a-z_]+)=" | sort | tr "\n" " ")"
+log "paths: appdest=$APPDEST pkgvar=$PKGVAR data=$DATA port=$PORT"
+
+# ---------- 工具 ----------
+image_exists(){ docker image inspect "$1" >/dev/null 2>&1; }
+port_up(){ (exec 3<>"/dev/tcp/127.0.0.1/$1") >/dev/null 2>&1; }
+
+resolve_image(){
+  if [ -s "$PKGVAR/image.override" ]; then
+    IMAGE="$(head -n1 "$PKGVAR/image.override" | tr -d " \r\n")"
+    if [ -n "$IMAGE" ] && image_exists "$IMAGE"; then log "image: 使用 image.override -> $IMAGE"; return 0; fi
+  fi
+  if image_exists "$IMAGE_LOCAL"; then IMAGE="$IMAGE_LOCAL"; log "image: 使用 $IMAGE"; return 0; fi
+  if image_exists "$IMAGE_BASE"; then IMAGE="$IMAGE_BASE"; log "image: 使用基础镜像 $IMAGE"; return 0; fi
+  log "image: 本机没有微信镜像"; return 1
+}
+
+prepare_entry(){
+  local tagf="$RUN/entry.image"
+  local cur=""
+  [ -s "$tagf" ] && cur="$(cat "$tagf")"
+  if [ -x "$ENTRY_FILE" ] && [ -s "$ENTRY_FILE" ] && [ "$cur" = "$IMAGE" ]; then return 0; fi
+  log "entry: 从 $IMAGE 提取入口脚本"
+  docker run --rm --entrypoint cat "$IMAGE" /wechat-container-start > "$ENTRY_FILE.tmp" 2>>"$LOG" || { rm -f "$ENTRY_FILE.tmp"; log "entry: 提取失败"; return 1; }
+  if [ ! -s "$ENTRY_FILE.tmp" ]; then rm -f "$ENTRY_FILE.tmp"; log "entry: 提取到空文件"; return 1; fi
+  sed -i 's/^export SELKIES_ENABLE_BASIC_AUTH=true$/export SELKIES_ENABLE_BASIC_AUTH="${SELKIES_ENABLE_BASIC_AUTH:-true}"/' "$ENTRY_FILE.tmp"
+  mv -f "$ENTRY_FILE.tmp" "$ENTRY_FILE"
+  chmod 755 "$ENTRY_FILE"
+  echo "$IMAGE" > "$tagf"
+  log "entry: 已准备免登录入口脚本"
+}
+
+fix_data_owner(){
+  if [ "$(stat -c %u "$DATA" 2>/dev/null || echo 0)" = "1000" ]; then return 0; fi
+  log "data: 修正数据目录属主为 1000:1000"
+  docker run --rm --entrypoint bash -v "$DATA:/t" "$IMAGE" -lc "chown -R 1000:1000 /t" >>"$LOG" 2>&1
+}
+
+# ---------- 安装向导 ----------
+stop_setup(){
+  if [ -s "$PKGVAR/setup.pid" ]; then
+    local p; p="$(cat "$PKGVAR/setup.pid" 2>/dev/null)"
+    [ -n "$p" ] && kill "$p" 2>/dev/null
+    rm -f "$PKGVAR/setup.pid"
+  fi
+  pkill -f "vm/setup.py" 2>/dev/null
+  return 0
+}
+start_setup(){
+  stop_setup
+  sleep 1
+  SETUP_PORT="$PORT" SETUP_HTTPS_PORT="$HTTPS_PORT" SETUP_SIDE_PORT="$SIDE_PORT" SETUP_API_PORT="$API_PORT" \
+  SETUP_PKGVAR="$PKGVAR" SETUP_APPDEST="$APPDEST" SETUP_MAIN="$SELF_DIR/cmd/main" \
+  SETUP_IMAGE_BASE="$IMAGE_BASE" SETUP_IMAGE_LOCAL="$IMAGE_LOCAL" SETUP_DATA="$DATA" \
+  setsid nohup "$PY" "$APPDEST/vm/setup.py" >> "$PKGVAR/setup.out" 2>&1 &
+  echo $! > "$PKGVAR/setup.pid"
+  sleep 1
+  log "setup: 安装向导已启动 pid=$(cat "$PKGVAR/setup.pid" 2>/dev/null) 端口 $PORT"
+}
+
+# ---------- HTTP 跳板 / 侧车 / 看护 ----------
+stop_redirect(){
+  if [ -s "$PKGVAR/redirect.pid" ]; then
+    local p; p="$(cat "$PKGVAR/redirect.pid" 2>/dev/null)"
+    [ -n "$p" ] && kill "$p" 2>/dev/null
+    rm -f "$PKGVAR/redirect.pid"
+  fi
+  pkill -f "vm/redirect.py" 2>/dev/null
+  return 0
+}
+start_redirect(){
+  stop_redirect
+  REDIR_PORT="$PORT" REDIR_HTTPS_PORT="$HTTPS_PORT" setsid nohup "$PY" "$APPDEST/vm/redirect.py" >> "$PKGVAR/redirect.out" 2>&1 &
+  echo $! > "$PKGVAR/redirect.pid"
+  log "redirect: 端口 $PORT 已跳转到 https 端口 $HTTPS_PORT pid=$(cat "$PKGVAR/redirect.pid" 2>/dev/null)"
+}
+
+stop_sidecar(){
+  if [ -s "$PKGVAR/sidecar.pid" ]; then
+    local p; p="$(cat "$PKGVAR/sidecar.pid" 2>/dev/null)"
+    [ -n "$p" ] && kill "$p" 2>/dev/null
+    rm -f "$PKGVAR/sidecar.pid"
+  fi
+  pkill -f "sidecar/wxsidecar.py" 2>/dev/null
+  return 0
+}
+start_sidecar(){
+  stop_sidecar
+  if [ ! -f "$APPDEST/sidecar/wxsidecar.py" ]; then log "sidecar: 未随包提供，跳过"; return 0; fi
+  WX_SIDECAR_PORT="$SIDE_PORT" WX_API="http://127.0.0.1:$API_PORT" WX_DATA="$DATA" \
+  WX_IMAGE="$IMAGE" WX_SIDECAR_LOG="$PKGVAR/sidecar.log" \
+  WX_AUTO_SEND="${WX_AUTO_SEND:-0}" WX_SEND_BTN_X="${WX_SEND_BTN_X:-400}" WX_SEND_BTN_DY="${WX_SEND_BTN_DY:-32}" \
+  setsid nohup "$PY" "$APPDEST/sidecar/wxsidecar.py" >> "$PKGVAR/sidecar.out" 2>&1 &
+  echo $! > "$PKGVAR/sidecar.pid"
+  log "sidecar: 端口 $SIDE_PORT pid=$(cat "$PKGVAR/sidecar.pid" 2>/dev/null)"
+}
+
+stop_watch(){
+  if [ -s "$PKGVAR/watch.pid" ]; then
+    local p; p="$(cat "$PKGVAR/watch.pid" 2>/dev/null)"
+    [ -n "$p" ] && kill "$p" 2>/dev/null
+    rm -f "$PKGVAR/watch.pid"
+  fi
+  pkill -f "vm/watch.sh" 2>/dev/null
+  return 0
+}
+start_watch(){
+  stop_watch
+  setsid nohup bash "$APPDEST/vm/watch.sh" "$SELF_DIR/cmd/main" "$CONTAINER" "$PKGVAR" "$PORT" "$API_PORT" >> "$PKGVAR/watch.out" 2>&1 &
+  echo $! > "$PKGVAR/watch.pid"
+  log "watch: 看护进程已启动"
+}
+start_fit(){
+  [ -f "$APPDEST/vm/fitwin.sh" ] || return 0
+  docker exec -d "$CONTAINER" bash /opt/fitwin.sh >/dev/null 2>&1
+  log 'fit: 已启动「微信窗口铺满」守护'
+}
+
+# ---------- 容器 ----------
+stop_container(){
+  docker rm -f "$CONTAINER" >/dev/null 2>&1
+  return 0
+}
+start_container(){
+  stop_container
+  fix_data_owner
+  log "docker: 启动 $IMAGE（画面端口 $HTTPS_PORT，接口端口 $API_PORT）"
+  docker run -d --name "$CONTAINER" \
+    --shm-size=1g --security-opt seccomp=unconfined \
+    -p "$HTTPS_PORT:3001" -p "$API_PORT:3000" \
+    -e PUID=1000 -e PGID=1000 -e TZ=Asia/Shanghai \
+    -e SELKIES_ENABLE_BASIC_AUTH=false -e PASSWORD=wxlx \
+    -e AUTO_START_WECHAT=true \
+    -e SELKIES_WEB_ROOT=/opt/webroot \
+    -e SELKIES_KEYFRAME_INTERVAL=2 \
+    -v "$DATA:/config" -v "$ENTRY_FILE:/wechat-container-start:ro" -v "$APPDEST/vm/fitwin.sh:/opt/fitwin.sh:ro" \
+    -v "$APPDEST/vm/webroot:/opt/webroot:ro" \
+    "$IMAGE" >> "$LOG" 2>&1
+  local rc=$?
+  if [ $rc -ne 0 ]; then log "docker: 启动失败 rc=$rc"; return 1; fi
+  sleep 2
+  local st; st="$(docker inspect --type container -f "{{.State.Status}}" "$CONTAINER" 2>/dev/null)"
+  log "docker: 容器状态 $st"
+  [ "$st" = "running" ] || return 1
+  return 0
+}
+
+wait_ports(){
+  local i=0 n="${1:-60}"
+  while [ $i -lt $n ]; do
+    if port_up "$HTTPS_PORT" && port_up "$API_PORT"; then log "ports: $HTTPS_PORT/$API_PORT 已就绪（等待 ${i}x2 秒）"; return 0; fi
+    sleep 2; i=$((i + 1))
+  done
+  log "ports: 等待超时（容器可能仍在启动，稍后再访问）"
+  return 1
+}
+
+stop_all(){
+  stop_watch
+  stop_sidecar
+  stop_redirect
+  stop_setup
+  stop_container
+  log "all: 已停止"
+}
+
+do_start(){
+  RC=0
+  if [ ! -f "$PKGVAR/.setup_done" ]; then
+    log "首次运行：进入安装向导（在线下载 / 导入 Linux 微信安装包）"
+    stop_all
+    start_setup
+    return 0
+  fi
+  if ! resolve_image; then
+    log "镜像缺失：回到安装向导"
+    stop_all
+    start_setup
+    return 0
+  fi
+  stop_all
+  prepare_entry || { log 'entry: 准备失败，无法启动'; return 1; }
+  start_container || { log 'docker: 启动容器失败'; return 1; }
+  start_redirect
+  start_sidecar
+  wait_ports 60
+  start_fit
+  start_watch
+  log "启动完成：http://<飞牛IP>:$PORT/ （端口 $PORT/$HTTPS_PORT/$SIDE_PORT/$API_PORT）"
+  return 0
+}
+
+do_status(){
+  local st; st="$(docker inspect --type container -f "{{.State.Running}}" "$CONTAINER" 2>/dev/null)"
+  echo "container: ${st:-none}"
+  echo "image: $(cat "$RUN/entry.image" 2>/dev/null)"
+  echo "ports: $PORT $HTTPS_PORT $SIDE_PORT $API_PORT"
+  echo "setup_done: $([ -f "$PKGVAR/.setup_done" ] && echo yes || echo no)"
+  for p in "$PORT" "$HTTPS_PORT" "$SIDE_PORT" "$API_PORT"; do
+    if port_up "$p"; then echo "  $p listening"; else echo "  $p down"; fi
+  done
+  # 飞牛约定：status 运行中退出 0、未运行退出 3（返回 0 会让应用中心以为已在运行而跳过 start）
+  if [ "$st" = "true" ] || port_up "$PORT"; then
+    echo "state: running"
+    return 0
+  fi
+  echo "state: stopped"
+  return 3
+}
+
+RC=0
+case "${1:-start}" in
+  start) do_start; RC=$? ;;
+  restart) log 'main restart'; do_start; RC=$? ;;
+  stop) stop_all ;;
+  status) do_status; RC=$? ;;
+  setup) stop_all; start_setup ;;
+  *) echo 'usage: main {start|stop|restart|status|setup}'; RC=1 ;;
+esac
+exit ${RC}

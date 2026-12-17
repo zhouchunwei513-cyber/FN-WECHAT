@@ -1,0 +1,15 @@
+#!/bin/bash
+set -o pipefail
+SELF_DIR="$(cd "$(dirname "$0")/.." 2>/dev/null && pwd -P)"
+APPDEST="${TRIM_APPDEST:-}"
+[ -n "$APPDEST" ] || APPDEST="$SELF_DIR/target"
+PKGVAR="${TRIM_PKGVAR:-}"
+[ -n "$PKGVAR" ] || PKGVAR="$SELF_DIR/var"
+mkdir -p "$PKGVAR" 2>/dev/null
+LOG="$PKGVAR/info.log"
+log(){ echo "[$(date +%F\ %T)] $*" >> "$LOG"; }
+log "upgrade_callback: start"
+if [ -f "$PKGVAR/.setup_done" ]; then
+  (setsid bash "$SELF_DIR/cmd/main" restart >> "$PKGVAR/info.log" 2>&1 &)
+fi
+exit 0

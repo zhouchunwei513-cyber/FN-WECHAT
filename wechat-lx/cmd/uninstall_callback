@@ -1,0 +1,18 @@
+#!/bin/bash
+set -o pipefail
+SELF_DIR="$(cd "$(dirname "$0")/.." 2>/dev/null && pwd -P)"
+APPDEST="${TRIM_APPDEST:-}"
+[ -n "$APPDEST" ] || APPDEST="$SELF_DIR/target"
+PKGVAR="${TRIM_PKGVAR:-}"
+[ -n "$PKGVAR" ] || PKGVAR="$SELF_DIR/var"
+mkdir -p "$PKGVAR" 2>/dev/null
+LOG="$PKGVAR/info.log"
+log(){ echo "[$(date +%F\ %T)] $*" >> "$LOG"; }
+log "uninstall_callback: start"
+pkill -f "vm/watch.sh" 2>/dev/null
+pkill -f "sidecar/wxsidecar.py" 2>/dev/null
+pkill -f "vm/redirect.py" 2>/dev/null
+pkill -f "vm/setup.py" 2>/dev/null
+docker rm -f wechat-lx >/dev/null 2>&1
+log "uninstall_callback: 容器已删除，数据目录保留在 $PKGVAR/data"
+exit 0

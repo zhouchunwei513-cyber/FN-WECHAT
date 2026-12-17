@@ -1,0 +1,256 @@
+## v5.5.4（2026-12-11）
+
+- 抓屏脚本（wx_span / wx_menuclick）改为**动态读 xrandr 分辨率**并删除旧 raw 文件：客户端窗口尺寸变化后（如 1088x592）原来命中的是**上一帧残留文件**，导致像素差分恒为 0（右键「菜单没弹」的假象）。现在按实际分辨率抓屏、校验文件字节数。
+- 媒体另存为落盘改用**纯 ASCII 唯一临时名**（wxdl-<ms><ext>），成功后改回微信原名：修复 pelorus type 打中文丢字导致的文件名残缺，以及 outbox 同名文件造成的「nothing landed」假失败。
+- 新增 `stuck_close()`：检测卡住的「另存为」/覆盖确认框（AT-SPI `alert` + 「已存在」文本），优先用 pelorus 引用点「取消/否」，再退回 a11y 坐标点击；每次拖拽取文件前先清场。
+- 覆盖确认框自动点「是」，不再把对话框留在屏幕上挡住房微信（今天 16:2x 的「右键无反应」就是被自家残留对话框挡住主窗造成的）。
+- 部署件 md5：`wxsidecar.py` 见日志。
+
+## v5.5.3（2026-12-10）
+- 新增遗留 popup 清扫器（每 1.5s 扫 xdotool 可见 wechat 小窗，鼠标不在其上 2s 后 unmap，消除「搜索框残影」）；/api/popup/status 暴露统计
+- /api/bubbles 增加 dbg 诊断字段
+
+## v5.5.2（2026-12-10）
+
+- **修「画面残帧（stale tile）」永不恢复**：用户截图里会话列表某一行被替换成顶部搜索框的旧像素，经 AT-SPI 会话坐标与客户端画面逐行比对确认是 Selkies 视频流残帧，不是真实控件。
+- 根因：`selkies --keyframe-interval` 默认 0 = GOP 无限，只在解码错误时发关键帧，画面一旦错位就永远不自愈（只能 Ctrl+R / 改窗口尺寸 / 重连）。
+- 修法：`cmd/main` 的 `docker run` 增加 `-e SELKIES_KEYFRAME_INTERVAL=2`（每 2 秒一个恢复关键帧），容器已重建生效（`/proc/<selkies>/environ` 已见该变量）。
+
+## v5.5.1（2026-12-09）
+
+- 修侧车「微信右键 → 另存为」在真机上不稳定：改为**像素差分驱动的右键点击器**（容器内脚本 wx_menuclick.py），
+  点一下没反应就重点，直到画面真的变化才去读 a11y 菜单（WeChat 会吞掉 Escape 之后的第一下右键）。
+- 补上缺失的 `MEDIA_SPAN_PY`（图片/视频气泡里「真正有画」的横向范围检测），修复 `media_points`
+  报 NameError 导致只能盲点整行的问题；媒体候选点改为「画面中心」优先。
+- 修 `bubble_save` 解析菜单项坐标时的 `KeyError('x')`（a11y 菜单项给的是 `rect`）。
+- 实测（文件传输助手）：图片气泡 → 另存为 → outbox 落盘成功，两次连续调用均通过（~20–27s/次）。
+
+## v5.5.0（2026-12-09）
+
+- /api/bubble/drag：图片/视频气泡取原文件（微信右键「另存为」→ AT-SPI 定位菜单项 → pelorus 填路径保存），返回 {ok,name,size,path}，只写 SAVE['last'] 不进 dlq。
+- 新增快速菜单读取脚本 /tmp/atspi_menu.py（只扫 popup menu，约 130ms，替代 1.7s 全树扫描）与媒体像素范围脚本 /tmp/wx_span.py（列方差找图片真实横向范围），都做 md5 校验自动重装。
+- 候选点击点：先给调用方坐标，再按图片真实范围撒点，右键后重试读菜单（a11y 注册有延迟）。
+- save_handle 修复 outbox 已有同名文件时「never landed」的 before 集合 bug；拖拽模式结果不进 pending。
+- 前端 v5.5.0：拖拽手势发出后抑制指针事件 + 合成 pointerup。
+
+## v5.4.8（2026-12-09）
+
+### 修：远端「另存为…」接管彻底走无障碍（pelorus/AT-SPI），不再盲发按键
+
+- 旧实现（v5.4.7）把 pelorus 的窗口号当 X11 窗口 id 传给 `wmctrl -i -a`，聚焦失败后盲发 `ctrl+v`+`Return`：
+  路径被粘进微信聊天框并回车发出（15:49 曾误发给好友一行 `/config/relay/outbox/`）。盲发路径已彻底删除。
+- `wxsidecar.py` 新增/改写：`save_look_refs()` 解析 `look` 文本、`save_pick_field()` 打分选文件名框
+  （含「文件名称」+10、含 `="值"` +5、role 为 entry/edit +3，阈值 5）、`save_suggest_name()` 优先取 `="..."`
+  保留扩展名、`save_pick_button()` 只选「保存」（排除「另存为」「取消」）、`save_pick_confirm()` 处理覆盖确认框、
+  `save_handle()` 走 `type({ref})→click({ref})`，ref 过期（`Reference ... from an earlier look`）自动重新
+  look→重新解析→重填→重点，保存前 `rm -f` 同名旧文件，落盘判定为两次 `stat` 大小一致。
+- 实测（真对话框）：`[e145] text "文件名称：" ="单位-WB4.url"` → type 绝对路径 → click `[e146] 保存` →
+  67 字节文件落 `/config/relay/outbox`（内容与源一致）→ 客户端 `save.dlq` 16:03:35 → 本机保存对话框 →
+  `save.dlq-done ok:true` 16:03:45 → 侧车 `save: done` 清理 outbox，全链路 17 秒。
+- 部署：侧车 md5 `6320ad12e04ef024af510581580a3e9e`（`/vol3/@appcenter/wechat/sidecar/wxsidecar.py`，由常驻容器
+  `wxpad-sidecar` 运行），6082/6084 正常，`save_watch: start`。
+
+## v5.4.7（2026-12-09）
+
+- **侧车新增「远端另存为」接管**：`save_watch()` 常驻线程用 pelorus 无障碍树发现微信的「另存为/保存」对话框（Qt 自绘无子窗口，靠 X11 探针已确认可发现），自动把保存路径改成 `/config/relay/outbox/` 并回车，文件落 NAS 后进入导出队列。
+- 新接口：`GET /api/dlq`（队列）、`GET /api/dlq/file?id=`（流式下载，1MB 一片）、`POST /api/dlq/done`（处理后清 outbox 副本）。
+- 侧车改为跑在常驻容器 `wxpad-sidecar` 里（cgroup 持久，不再随临时容器退出被清理）。
+
+## v5.4.5（2026-12-09）
+
+## v5.4.6 — 2026-12-09
+
+- 助手面板「传输历史」顶部新增 **本机文件** 列表（读 Windows 本机中转目录，默认 `下载\微信助手`）：
+  - 行可**直接拖到桌面 / 资源管理器**（走 Electron `startDrag`，真实文件拖放，落位即复制）；
+  - **双击**用本机关联程序打开（Word/Excel/图片查看器等）；
+  - **右键**弹本机菜单：打开 / 另存为…（弹本机 `showSaveDialog`，带进度）/ 在资源管理器中显示 / 复制本机路径；
+  - 面板每次打开与切到「传输历史」都会自动刷新，另有「⟳ 刷新本机文件」按钮。
+- 说明：微信窗内右键的「另存为」属于远端 Linux 微信自己的菜单，只能在容器内弹对话框；要存到本机请用本列表的右键菜单或 Alt+右键的「另存为…」。
+
+- 新增常驻「📋」悬浮球：单击 = 把本机剪贴板（文件 / 截图 / 文字）直接送进微信输入框（仍按回车才发送），拖动 = 挪位置（位置与 💬 球各自记忆）。解决客户端改键后「复制粘贴发文件」没入口的问题。
+- 悬浮球拖拽逻辑泛化成 (`el, key, ratio, onClick`)，两个球互不影响；`📋` 球默认在右侧 52% 高度，避开发送键。
+- 面板外点收起时把 📋 球也视为面板自身点击，不会误收起。
+- webroot 版本号 ?v=5.4.5。
+
+## v5.4.4 — 2026-12-09
+
+- **修复：微信窗内右键时「我们的菜单」和「微信自己的菜单」叠在一起**（用户截图实测）。
+- 客户端（fnos-desktop）：右键默认完全让给微信自己的菜单；只有 **按住 Alt（或 Ctrl+Shift）再右键** 才弹我们的菜单。
+- Web 端（vm/webroot/fnos-drop.js）：微信助手面板「中转设置」页新增**本机剪贴板快捷操作**——「粘贴（自动识别）」「从微信同步到本机」「打开本机中转目录」，原来的右键功能一个不少。
+
+## v5.4.3 — 2026-12-09
+
+- **修复：底栏图标「看着在这儿、点着在那儿」的坐标错位**（用户实测：要往窗口下沿外多压 34px 才中）。
+- 根因：Selkies 输入层把点击换算成远端坐标时用的是缓存的布局参数（`m.ecY=34 / m.frameH=634`），而实际容器高度已被 34px 头部栏压到 601；布局变化后 `m` 不重算，于是每次点击都整体少算 34px，越靠底栏越明显。用户把窗口拉动一下（触发 resize 重算）即恢复正常，反证成立。
+- 修复：`vm/webroot/fnos-drop.js` 新增**输入映射自愈** `__wxSyncInput()`——对比 `#overlayInput` 当前 rect 与 Selkies 缓存 `m`，不一致即调 `webrtcInput._windowMath()` 重算；触发点：窗口 resize、ResizeObserver（overlayInput + #app）、visibilitychange、每秒轮询（前 150 秒）、以及每次 pointerdown/pointermove/wheel/touchstart（180ms 节流）、首屏 1.2s/5s 兜底。
+- 诊断：`__wxDiagSend` 拆 geo / dom / body 三包上报到侧车 `/api/clip/probe`（绕过日志 600 字符截断），`?diag=1` 才记录每次点击坐标。
+
+## 5.4.2 (2026-12-09)
+
+修复「微信窗口底部工具条（表情/文件/截图/语音/发送）有时候按不动」：
+
+- **助手面板不再压住底栏**：`.wxh-panel` 由 `top:12/bottom:12/宽 min(380px,92vw)` 改为 `top:12/bottom:96/宽 min(352px,74vw)`，
+  面板打开时底部工具条整行仍可点击（headless 实测：面板开时「发送」位置命中 `#send`）。
+- **进度卡片穿透点击**：`#wxh-prog-stack bottom:72px→118px`；`.wxh-card` 改 `pointer-events:none`，
+  仅 `.wxh-card-title`（可拖出文件）与 `.wxh-card-actions`（重试）接收指针事件，卡片压到哪都点得动底层画面。
+- **面板开着点别处自动收起**：document 捕获阶段 `pointerdown`，目标不在面板/悬浮球内即收起；`Escape` 也可关。
+- **悬浮球层级提到面板之上**（z-index 2147483003→2147483006），面板开着还能点球。
+- **拖拽蒙层看门狗**：`dragenter/dragover` 每次 arm 1.5s 定时，无新事件自动隐藏蒙层，避免拖到别的窗口后残留发暗/挡视线。
+
+验证：本地 harness（chromium headless + elementFromPoint 打点）复测卡片本体穿透、标题可拖、面板开时发送键可点、点外部与 Esc 收起；
+NAS `/vol3/@appcenter/wechat/vm/webroot` 与容器 `/opt/webroot` 三处 md5 一致（fnos-drop.js 1e5676bb…、helper.css 6f2b24fa…），未重启容器（不打断已登录微信）。
+
+## v5.4.1（2026-12-09，微信助手悬浮球可拖动，不再压住发送按钮）
+
+用户 m16833 附图反馈：「微信助手的悬浮球搞成可移动的，现在压住了发送按钮」（截图里悬浮球正好盖住聊天窗右下角的发送键）。
+
+- **悬浮球（网页内 `.wxh-fab`）改为可拖拽**：`pointerdown/move/up` + `setPointerCapture`，位移 ≥5px 才算拖动，否则按点击处理（开合助手面板），不会出现"想拖结果打开了面板"。
+- **位置记忆**：拖完把 `{x,y}` 存 `localStorage['wxh-fab-pos']`，下次进页面自动恢复。
+- **默认位置避开发送键**：从右下角 `right:16px / bottom:16px` 改为右侧偏上（`x = 视宽-60, y = 视高×0.38`），首次使用就不压发送按钮。
+- **边界钳制**：拖动与 `window.resize` 时都被限制在视口内（留 4px 边距），拖不出屏幕。
+- `helper.css` 补 `touch-action:none; cursor:grab` 与拖拽态 `.wxh-fab-dragging`（抓手光标 + 更亮的阴影）。
+- 部署：只同步 webroot（`deploy-webroot-only.sh`），**不重启容器**，避免打断已登录的微信会话；容器内 `/opt/webroot/fnos-drop.js` md5 `58782bb747be5e590c52f4dd074bb250`、`helper.css` md5 `226480af823fdd387751fdd525adf95b` 与仓库一致。
+
+## v5.3.0（2026-12-04，微信收到的文件自动落到本机：下行文件桥）
+
+用户问「为什么飞牛版微信做不到微信文件直接保存到本地电脑，中间缺一个桥，你能写一个桥吗，可以适当的逆向」。
+
+- **根因：桥缺在服务端一半**。客户端 `fnos-desktop/wechat-bridge.js` 早就有下行通道：`start()` 里每 2 秒 `pollHandoff()` → `GET /api/handoff` → 逐个 `GET /api/handoff/file?id=` 存到 `%USERPROFILE%\Downloads\微信助手` → `shell.openPath` 打开。但侧车 `/api/handoff` 一直是空桩（恒返回空 items）、`/api/handoff/file` 恒 404 → 下行从来没通过。
+- **侧车实现**（`app/sidecar/wxsidecar.py`）：每 3 秒扫 `xwechat_files/<acct>/msg/file/<YYYY-MM>/`（宿主 0700 读不到时自动降级 `docker exec find -mindepth 5 -maxdepth 5`）；过滤零字节/临时后缀/>512MB/启动前旧文件/正在写的文件；按路径去重；`/api/handoff` 返回待下载条目（隐藏 path）；`/api/handoff/file?id=` 下发字节并带 `Content-Disposition: attachment; filename*=UTF-8''…`，**先发后出队**（客户端可重试）。
+- **回声抑制**：自己发出去的文件也落在同一个目录 → `POST /api/upload` 时记名字+大小，30 分钟内同名的入队直接跳过，避免「刚发出去的文件又被当收到推回来」。
+- **客户端改为通知式落地**：`wechat-bridge.js` 新增 `notifySaved(name, dst)`，收到文件先弹系统通知（点通知在资源管理器里定位），不再每个文件都自动 `openPath` 弹程序窗口；无通知能力时退回原行为。
+- 实测（NAS 侧）：造 `msg/file/2026-12/接收测试-桥.txt` → 8 秒内入队 → 下载字节正确（UTF-8 中文无损）→ 出队；去重生效。真机（家里机）：`下行桥-测试.xlsx` 20 B 落在 `C:\Users\Administrator\Downloads\微信助手\`，侧车日志 `handoff: delivered 下行桥-测试.xlsx (20 bytes)`。
+## v5.2.4（2026-12-02，修「粘贴成功但弹假报错、发送按钮点不动」）
+
+用户实测 5.2.3：本机复制文件 → Ctrl+V 能挂进输入框了，但同时弹出「没读到剪贴板里的文件」兜底卡片，且微信的「发送」按钮点了没反应。
+
+- **删掉网页侧的粘贴兜底流程**：5.2.1/5.2.2 留下的 `#fnosPasteSink` 隐藏可编辑元素 + keydown/paste 监听 + 「没读到剪贴板里的文件」提示全部移除。现在 Ctrl+V 完全由客户端 preload 负责，页面不再抢焦点、不再误报。
+- **根因认定**：兜底卡片出现是因为页面仍在等一个**永远等不到的 paste 事件**（文件已由 preload 直接走 `wechat:drop` 上传），属于误报；而页面在 Ctrl+V 时把焦点挪走，会让 Selkies 的输入通道表现异常。
+- **侧车挂附件更稳**（`wxsidecar.py`）：新增 `wait_path_filled()` 读对话框无障碍树确认「文件名称」里真写进了路径；`fill_path(path, mode, dlg)` 先把焦点 `wmctrl -i -a` 给对话框再粘，避免 ctrl+v 落到微信输入框变成一行路径文本（用户 5.2.0 时就遇到过）；`chat_text()` 在窗口 id 变化时重取一次，消掉「当前没有打开的会话」的误判。
+- 版本：manifest 5.2.4、`index.html` 引用 `fnos-drop.js?v=5.2.4`、侧车 `server_version = wxsidecar/5.2.4`。
+- 实测：侧车 `POST /api/send?name=clicktest.txt` → `click 400,640 → dialog 6 paste → attached (paste) → staged`；随后点微信绿色「发送」按钮（1148x672 下坐标 1103,640）→ 消息列表出现 `文件 clicktest.txt 41B`，输入框清空、发送按钮回 disabled。证明「点发送」本身是好的。
+- 运维结论：**`docker restart wechat-lx` 会让已打开的网页输入通道失效**（用户侧表现为画面还停在旧帧、拖拽/粘贴还能用、但点微信里的按钮没反应），遇到这种情况刷新网页即可。热更新前端/侧车不要再重启容器。
+## v5.2.3（2026-12-02，Ctrl+V 真正打通：改由客户端 preload 读系统剪贴板）
+
+5.2.1/5.2.2 都在页面里找 paste 事件，真机探针证明**浏览器根本不派发**：Selkies 页面对 keydown 做了处理，Electron 里 `navigator.clipboard` 也拿不到文件。改为在客户端进程里读。
+
+- 客户端 `preload.js`（`--fnos-wechat` 窗口）新增 Ctrl/Cmd+V 捕获监听：读到剪贴板文件就直接 `ipcRenderer.send('wechat:drop', paths)`，走已有的 `wechat-bridge` 上传→挂附件链路（与拖拽完全同一条）。
+- 读文件改走 PowerShell：`Get-Clipboard -Format FileDropList`，**每条路径用 Base64(UTF-8) 回传**再在渲染进程解码——避免 GBK/UTF-8 混用把中文名变成 `-.txt`（实测第一版就是这么丢的）。
+- `require('electron').clipboard` 在这套 preload 里是 **undefined**（`hasEclip:false`），所以不再依赖它；`child_process` 惰性 require，失败也不影响监听安装。
+- 只 `preventDefault` 不 `stopImmediatePropagation`：Cmd/Ctrl+V 仍然转发给远端，文字粘贴行为与之前一致（Selkies 本身没有「本地文本→远端」的同步，所以此前也粘不进文字）。
+- 前端新增「外部任务看板」：每 1.2 秒轮询 `/api/send/job`，客户端 preload 发起的粘贴也会弹进度卡片（上传 → 正在送入微信 → 已放入输入框，按回车发送）。
+- 实测（家里机真机，计划任务模拟 Ctrl+V）：`clip-ps n=1 names=C:\Users\Public\剪贴板测试-中文名.txt` → `drop.files count:1` → 侧车 `job upload 已收到 剪贴板测试-中文名.txt（53 字节）` → `job done 已放入输入框，按回车发送`，微信侧未自动发送。
+## v5.2.2（2026-12-02，修「复制文件 → Ctrl+V 粘贴」在微信页面上收不到事件）
+
+用户实测 5.2.1 的 Ctrl+V 无效（截图里输入框只多了一行路径文字）。
+
+- 根因：Chrome/Electron **只在可编辑元素上派发带文件的 `paste` 事件**；Selkies 页面焦点在 canvas 上，所以 `window` 上的 paste 监听永远等不到事件，Ctrl+V 被原样转发给远端 → 视觉上什么都没发生。
+- 修法：`fnos-drop.js` 加隐藏`contenteditable`接收器 `#fnosPasteSink`（2x2px、透明、z-index:-1）。按下 Ctrl+V 时把焦点临时切过去，让浏览器把剪贴板内容粘到它身上；`paste` 事件走同一套处理（有文件 → `preventDefault` + 上传→挂进输入框；无文件 → 立即还原焦点，文字粘贴照旧交给微信）。
+- 兜底提示：按下 Ctrl+V 后 800ms 内没收到 paste 事件，弹卡片「没读到剪贴板里的文件」+ 按钮「选择电脑上的文件」（走既有 picker 管线）。
+- 诊断：新增 `POST /api/clip/probe`，前端把 `keydown` / `paste`（文件数、types、文本前 120 字）/ `no-paste` 三种探针写进侧车日志，便于按用户实际操作定位。
+- 已验证：headless chromium 里真实 `keydown`（`{key:'v',ctrlKey:true}`）能创建并聚焦接收器；CDP 合成按键无法驱动原生粘贴，故端到端仍需真机验证。
+
+## v5.2.1（2026-12-02，在本机复制文件 → 微信输入框 Ctrl+V 直接粘贴发送）
+
+用户 m14936：点「发送文件」好用了，接下来要「本地电脑复制文件，Linux 微信对话框粘贴发送，也显示进度条」。
+
+- 前端 `fnos-drop.js` 新增 `paste` 捕获监听（window 捕获阶段，`preventDefault + stopPropagation`）：从 `clipboardData.files` 或 `items` 里 `kind==='file'` 的条目取出文件，直接复用手选/拖拽那条管线——`cancel 远端框 → upload（带百分比）→ send（挂进输入框）`，多选排队。
+- 纯文本/图片粘贴不受影响（没有文件就 `return`，交给微信自己处理）；卡片先提示「已从剪贴板读取 N 个文件」，再进入上传进度。
+- **验证方式（隔离，不碰用户正在用的微信）**：headless chromium 加载测试页（`http://127.0.0.2:7099`，脚本推导出的 API 指向 127.0.0.2:6084 → 无人监听），用 CDP 构造 `new ClipboardEvent('paste',{clipboardData: DataTransfer})` 并塞入 `File('剪贴板测试-中文.txt')`：
+  - `defaultPrevented === true`、`window.__fnosDropLoaded === true` → 事件确实被接管；
+  - 卡片按预期走到「正在上传到 NAS」→（对假地址）「上传失败 无法连接 NAS」→ 证明后续链路就是既有的 upload→send 管线。
+- 真实环境里 upload→send 链路今天已被用户实测两次（点「发送文件」选 `wechat-5.2.0-x86.fpk`、拖 `满意度调查表.jpg`，job 都到 `attached (paste) → staged`），故未再对生产会话做粘贴压测。
+
+## v5.2.0（2026-12-02，微信里点「发送文件」直接弹本机资源管理器）
+
+用户 m14880：拖拽已经好用了，但点微信工具栏里的「发送文件」时，弹出的是容器里的 Linux 文件框（只看得见 /config/Desktop），希望能直接调起本地电脑的资源管理器，选完显示进度条。
+
+- **侧车新增对话框看护**（`pick_watch()` 线程，1 秒一轮）：微信弹出「选择文件 / 打开 / Select」窗口时置 `PICK.pending` 并把 job 阶段写成 `pick`；对话框关掉 3 秒后自动清状态。`PICK.sending` 在 `send_file()` 执行期间置位，避免自己开对话框时误触发。
+- **新接口**：`GET /api/pick` → `{pending, age, dialogs}`；`POST /api/pick/cancel` → 先关掉远端那个文件框再返回（否则它会挡住微信）。
+- **前端 `fnos-drop.js`**：每 1.5 秒轮询 `/api/pick`，一旦 pending 立刻弹卡片「微信正在发送文件」并尝试 `input.click()`（用户刚点过微信按钮，通常还在浏览器激活窗口内，能直接弹出系统选择框）；若被浏览器拦下，卡片上还有「选择电脑上的文件」按钮兜底，另给「用微信里的对话框」关闭卡片。
+- 选完文件后：`POST /api/pick/cancel` 关掉远端框 → 逐个 `POST /api/upload`（带上传百分比）→ `POST /api/send`（挂进输入框）→ 卡片显示「已放入输入框，按回车发送」。支持多选，逐个排队。
+- **实测**：容器内点工具栏 → `/api/pick` 1 秒内 `pending: true, dialogs: 1`，无障碍树出现 `#32 "选择文件" 608x452`；`cancel` 后对话框关闭（`closed: true`）；上传→发送全链跑通（`click 400,610 → dialog 33 paste → attached → staged`）。
+- 侧车 `server_version` 5.2.0。
+
+## v5.1.3（2026-12-02，修「文件未找到」：中文文件名丢字 + 挂附件判定）
+
+用户 m14587 附图：拖 `小店二安装明细.xls` 进微信，「选择文件」框里路径变成 `/config/Desktop/小店二安明细.xls`，弹「文件未找到」。
+
+- **根因**：侧车用 `xdotool type` 逐字敲路径，中文会丢字（少一个「装」）。ASCII 文件名从来不出问题。
+- **修法**：`fill_path()` 默认改走**剪贴板粘贴**——`printf %s <路径> | xclip -selection clipboard` → `ctrl+a` → `ctrl+v`，不再需要 `ctrl+l`（那会抢焦点）；无 xclip 时降级 `xdotool type --delay 150`（原来 25ms 更易丢字）。
+- **第二个 bug**：待发附件不进无障碍文本树，旧校验 `after.count(name) > before.count(name)` 恒为假 → 永远记 `staged (unverified)`，且失败重试会重复挂附件（实测一次拖拽挂出 3 个）。改用「发送按钮状态」判据：空输入是 `button "发送" [disabled]`，挂了附件后 `disabled` 消失；按钮不存在 = 没打开会话。
+- **重试收口**：最多两轮（paste → type），只在「对话框还开着」或「对话框关了但发送按钮仍禁用」时重试，避免重复附件。
+- `wx_win()` 改用 xdotool 枚举（`wmctrl -lG` 在 dock 被 unmap 后会 **段错误 rc=139**）。
+- fitwin.sh 同步重写：窗口枚举全部走 xdotool，dock 匹配放宽到 `*panel*|*面板*`；`wmctrl` 只用于 `-i -r -b` / `-i -a`（不列举，不受段错误影响）。
+- 实测：`签证--更新-一次网更换坞城南路支干线（龙兴街-晋阳街）-改造10.23.docx`（超长中文名）挂附件一轮成功，回车后消息列表恰好一条；`二次测试-中文.docx` 同样一次一条。
+
+## v5.1.1（2026-12-02，拖文件只挂进输入框，不自动发送）
+
+用户 m14534：「不要自动发送，我按回车或者点击发送才能真正发送出去」。
+
+- 侧车 `send_file()` 去掉第二个回车（原来填完路径回车挂附件后又按一次回车直接发出）。现在流程到「文件已挂到输入框」就结束：激活微信窗口 → 点工具栏「发送文件」→ Ctrl+L 填 `/config/Desktop/<name>` → 回车把文件挂进输入框 → `wmctrl -i -a` 把焦点交回聊天输入框 → 回读无障碍树确认文件名已出现（step=`staged`）。由用户自己按回车或点「发送」。
+- 保留自动发送能力但默认关闭：环境变量 `WX_AUTO_SEND=1`（`cmd/main` 会从宿主同名环境变量透传），值为 1/true/yes/on 时恢复旧行为（末尾再按一次回车并校验消息列表）。发送按钮坐标也改成可调：`WX_SEND_BTN_X`（默认 400）、`WX_SEND_BTN_DY`（默认 32）。
+- 前端 `fnos-drop.js`：完成态文案由「已发送 ✓」改为「已放入输入框，按回车发送」，副标题提示「微信里按回车或点「发送」」，卡片停留 9 秒（原 2.6 秒）；拖拽蒙层文案改为「文件会先传到 NAS，再挂进当前会话；发送由你按回车确认」。`index.html` 的脚本引用加 `?v=5.1.1` 破缓存。
+- 侧车 `server_version` 5.1.1。
+## v5.1.0（2026-12-02，拖文件直发微信：进度卡片 + 侧车真发）
+
+- **网页侧注入**：Selkies 前端整站抓到 `app/vm/webroot`（12 个文件 2.0MB），`index.html` 末尾注入 `fnos-drop.js`；`cmd/main` 的 docker run 增加 `-e SELKIES_WEB_ROOT=/opt/webroot` 与 `-v $APPDEST/vm/webroot:/opt/webroot:ro`。容器日志出现 `Serving the web client from web_root /opt/webroot` 即为生效。
+- **fnos-drop.js**（143 行）：拖文件进页面 → 全屏蒙层「松手，发送到微信」→ 右下角进度卡片（正在交给客户端… → 正在打开发送文件对话框 → 已发送 ✓ / 失败带原因）；上传/发送优先交给飞牛客户端（preload 的 `wechat:drop`），不 `stopPropagation`；2.5 秒内 `/api/send/job` 没有新进度就自己走 `POST /api/upload?path=/`（XHR 出百分比）再 `POST /api/send?name=`，所以在纯浏览器里也能用；暴露 `window.__fnosDropTest(file)` 供自动化测试。
+- **实机验证（headless chromium + CDP，页面 https://127.0.0.1:6081/）**：`window.__fnosDropLoaded === true`、`document.scripts` 含 `https://…/fnos-drop.js`；触发 `__fnosDropTest(new File(...))` 后卡片依次显示「正在交给客户端…」→「正在打开发送文件对话框」，文件真的落到 `/config/Desktop/browser-drop.txt`（28 字节）。
+- 回归：logged-in 状态下整链（upload→send）此前实测 6.5 秒成功（v5.1 侧车）；登录页状态下 `send` 会按预期返回「没能打开选择文件对话框（微信可能不在前台）」。
+
+
+- 侧车重写 `app/sidecar/wxsidecar.py`（v5.1）：新增 `POST /api/upload`（multipart 或裸 body，落 `/config/Desktop`，失败回退 docker cp + chmod/chown 1000:1000）、`POST /api/send?name=`（激活微信窗 → 点工具栏「发送文件」(x=WX_SEND_BTN_X 默认 400, y=h-WX_SEND_BTN_DY 默认 32) → Ctrl+L 填 `/config/Desktop/<name>` → 回车挂附件 → 回车发送 → 回读 a11y 消息列表校验）、`GET /api/send/job`（阶段/百分比/步骤）、`GET /api/drop/job` 别名；所有响应带 CORS 头；端口 6082 HTTP + 6084 HTTPS（自签证书 openssl 生成在 WX_RUN_DIR）。
+- 实测：`curl -F file=@dsh-drop.txt /api/upload?path=/` → `{"ok":true,"name":"dsh-drop.txt","size":21}`；`/api/send?name=dsh-drop.txt` → 6.5 秒，job steps = upload→start→win 0x01000011 1148x672+0+0→click 400,640→dialog 22→attached→verified in message list。
+- 飞牛客户端 5.3.29 自带拖放：preload.js（`--fnos-wechat`）接管 drop → IPC `wechat:drop` → wechat-bridge.js `sendFiles()` → `POST /api/upload?path=/`（multipart 字段 `file`）+ `POST /api/send?name=`。契约与本次实现一致。
+## v5.0.3（2026-12-02，修「页面点不动」+ 铺满改法）
+
+- **根因**：5.0.2 用 `_NET_WM_STATE_FULLSCREEN` 铺满，微信自己弹出的模态子窗口（「选择文件」600x418）会被压在顶层全屏窗**下面**（`_NET_WM_STATE_HIDDEN`、不在 `_NET_CLIENT_LIST_STACKING` 里）——看得见主界面却什么都点不动，因为模态框在拦输入。
+- **改法**：`vm/fitwin.sh` 不再用全屏。每 2 秒：① 把 Selkies 底部 dock（`selkies-desktop panel`，52px strut 会把 workarea 压成 1148x620）`xdotool windowunmap` 掉，workarea 恢复 1148x672；② 微信窗口若有 FULLSCREEN 先移除，再 `wmctrl -b add,maximized_vert,maximized_horz` → 1148x672 满屏且**无标题栏**；③ 兜底：class=wechat 的非主窗若处于 HIDDEN 就 `wmctrl -i -a` 唤醒。
+- 实测：`_NET_WORKAREA = 0,0,1148,672`、`wmctrl -lG` 微信 0 0 1148 672；点会话项选中态正常切换；点「朋友圈」子窗口能正常浮到最上层（`0x10000a7` 在 stacking 末尾）。
+## v5.0.2（2026-12-02，微信窗口默认铺满）
+
+用户 m14039「要默认铺满」。
+
+**根因**：Selkies 桌面底部 dock（`selkies-desktop panel`，`_NET_WM_STRUT` 52px）压缩了 workarea 到 1148x620，Openbox 因此不让微信窗口超过这个尺寸；`wmctrl -b add,maximized_*` 与 `xdotool windowsize` 都无效（Qt 窗口有 min/max 提示）。
+
+**做法**：给微信窗口加 `_NET_WM_STATE_FULLSCREEN`（`wmctrl -i -r <wid> -b add,fullscreen`）→ 1148x672，正好盖住 dock；新增容器内守护 `vm/fitwin.sh`（每 2 秒用 `wmctrl -lG` 找标题为 微信/WeChat 的窗口，缺 FULLSCREEN 就补上），由 `cmd/main` 的 `start_fit()` 在端口就绪后 `docker exec -d` 拉起，随窗口重建/分辨率变化自动复位。
+
+验证：`wmctrl -lG` → `0x01000011 0 0 0 1148 672 … 微信`；截图底部像素已从桌面壁纸变为微信窗口底色；守护日志只有一次 `fullscreen`，无重复刷屏。
+## v5.0.1（2026-12-02，修「装了但服务从不启动」）
+
+**根因**：`cmd/main status` 恒返回 0。飞牛应用中心的 ctl 约定是 `status` **运行中退出 0、未运行退出 3**；返回 0 被当作「已在运行」，于是启用后只反复调 status、从不调 `start`，向导页（6080）永远起不来。日志表现为 `info.log` 里只有一串 `main invoked: arg=status`、端口全 down。
+
+**修复**：
+1. `do_status` 改为按 `docker inspect .State.Running` 或端口存活判定，运行中 `return 0`，否则 `return 3`。
+2. `case` 里补 `status) do_status; RC=$? ;;`（原来没接 `$?`，`exit ${RC}` 被 RC=0 覆盖）。
+3. `status` 调用不再打印整行环境变量，避免 `info.log` 被 30 秒一次的心跳刷爆。
+
+验证：`bash -x cmd/main status` 追踪到 `state: stopped` → `return 3` → `exit 3`；对照 Lucky / trim.docs 的官方 main 均为同一约定（注释原文：exit 0 if running, exit 3 if not running）。
+# 变更记录 · 飞牛版微信（wechat-lx）
+
+## v5.0.0（2026-12-02，瘦身包 + 首次安装向导）
+
+包体积 267KB（不含镜像与安装包），镜像与微信安装包在首次启用时由向导按需获取。
+
+### 首次启动向导（app/vm/setup.py）
+- 访问 http://飞牛IP:6080/ 即是向导页：①准备底座（wechat-selkies 约 1.2GB，分块多线程从 ghcr 拉取）②Linux 版微信安装包（在线下载官方 deb 约 221MB，或导入本地 .deb）③安装并启动。
+- 下载/导入完成后点「开始安装并启动微信」：`docker build` 把 deb 装进底座生成 `fn-wechat-lx:5.0.0`，校验 `/usr/bin/wechat` 存在后自动写 `.setup_done` 并拉起微信。
+- 支持「跳过，用底座自带的微信」（底座镜像内已含 4.1.13.29）。
+- 进度条 + 日志尾巴实时刷新（1.5 秒轮询 /api/status）；上传支持进度显示，流式落盘不占内存。
+
+### 运行侧（cmd/main）
+- 端口布局：PORT=画面入口（默认 6080，HTTP 跳板 302 到 HTTPS）；PORT+1=Selkies HTTPS；PORT+2=侧车（客户端 wechat-bridge 约定的 6082）；PORT+3=容器 3000 裸 HTTP（给程序调 pelorus 无障碍接口）。
+- 免登录：启动前从镜像取 `/wechat-container-start`，把 `export SELKIES_ENABLE_BASIC_AUTH=true` 改成可被环境变量覆盖，再以只读挂载覆盖，网页不再弹 Authorization Required。
+- 数据目录（默认 /vol3/@appdata/wechat/data）映射到容器 /config，登录态与聊天记录都在里面；启动时自动修正属主为 1000:1000。
+- 看护（app/vm/watch.sh）：每 30 秒检查容器状态、无障碍接口、跳板，异常且超过 300 秒冷却则重启服务。
+- 侧车（app/sidecar/wxsidecar.py）：6082 提供 /health、窗口恢复、无障碍接口透传；文件收发与剪贴板转接留待后续版本（本版发文件用网页侧栏「文件」面板）。
+
+### 实测（本机 NAS，2026-12-02）
+- 空环境向导：底座跳过（已存在）→ 官方 deb 下载 221MB 约 13 秒 → docker build 22 秒 → 校验 `Package: wechat install ok installed`、`/usr/bin/wechat -> /opt/wechat/wechat` → 自动启动容器 healthy → 6080 跳板 302、6082 侧车 health、6083/6093 pelorus desktop 里出现 `wechat/微信` 窗口。
+- 真实环境首次拉底座镜像的耗时按本机实测为：1.22GB 分块 6 线程约 2 分钟（ghcr.chenby.cn + 官方 token）。
+
+### 已知限制
+- 本版侧车未实现文件接收（handoff）与剪贴板转接；发文件用微信窗口右侧的「文件」面板上传。
+- 镜像约 3.16GB（底座）+ 本地镜像 4.18GB，需要 /vol1 有足够空间。
+- 腾讯可能对同一账号多端同时在线有限制；Linux 版微信与手机端可同时在线，与 Windows/Mac 端在策略上略有差异。

@@ -1,0 +1,13 @@
+#!/bin/bash
+set -o pipefail
+SELF_DIR="$(cd "$(dirname "$0")/.." 2>/dev/null && pwd -P)"
+APPDEST="${TRIM_APPDEST:-}"
+[ -n "$APPDEST" ] || APPDEST="$SELF_DIR/target"
+PKGVAR="${TRIM_PKGVAR:-}"
+[ -n "$PKGVAR" ] || PKGVAR="$SELF_DIR/var"
+mkdir -p "$PKGVAR" 2>/dev/null
+LOG="$PKGVAR/info.log"
+log(){ echo "[$(date +%F\ %T)] $*" >> "$LOG"; }
+log "install_callback: start"
+log "install_callback: done（镜像与微信由首次启用的安装向导处理）"
+exit 0

@@ -1,0 +1,208 @@
+<!doctype html>
+<!-- wxrelay.html —— NAS 版微信助手（中转服务器）· 5.7 标记（小欧 / 2026-12-17）
+     独立网页，直接对接宿主侧车接口：
+       GET/POST /api/relay/config（自定义 NAS 中转目录；POST 会自动 mkdir -p = 在 NAS 上建文件夹）
+       GET  /api/relay/usage    （v5.7：中转目录占用——文件数 / 总大小，AC-30）
+       POST /api/relay/clean    （v5.7：一键清理，confirm:false 预览 / true 真删，AC-30「清理需确认」）
+       GET  /api/transfers      （浏览中转文件 = 双向传输清单）
+       GET  /api/relay/file     （下载中转文件）
+       POST /api/upload         （上传中转文件，落 NAS 中转目录）
+     打开方式：https://<NAS>:6081/wxrelay.html  （http 页面则调 :6082，https 页面调 :6084）
+     可选令牌：URL 加 ?t=<token>（侧车 WX_SIDECAR_TOKEN 开启时需要）。
+     硬约束：只挂不发 —— 上传仅落中转目录，绝不代发微信消息。 -->
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>微信助手 · NAS 中转服务器</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  :root {
+    --bg: #14161a; --card: #1d2127; --card2: #242a32; --line: #323a45;
+    --fg: #e8ecf1; --dim: #9aa7b5; --acc: #4c8dff; --ok: #3ecf8e; --warn: #f5a623; --err: #ff6b6b;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 18px; background: var(--bg); color: var(--fg);
+    font: 14px/1.6 -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif;
+  }
+  .wrap { max-width: 980px; margin: 0 auto; }
+  header { display: flex; align-items: center; gap: 10px; margin-bottom: 14px; }
+  header h1 { font-size: 18px; margin: 0; font-weight: 600; }
+  header .sub { color: var(--dim); font-size: 12px; }
+  .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--dim); flex: none; }
+  .dot.on { background: var(--ok); } .dot.off { background: var(--err); }
+  .sp { flex: 1; }
+  .card {
+    background: var(--card); border: 1px solid var(--line); border-radius: 12px;
+    padding: 14px 16px; margin-bottom: 14px;
+  }
+  .card h2 { font-size: 14px; margin: 0 0 10px; font-weight: 600; }
+  .hint { color: var(--dim); font-size: 12px; margin: 6px 0 0; }
+  .row { display: flex; gap: 8px; margin: 8px 0; flex-wrap: wrap; align-items: center; }
+  input[type=text] {
+    flex: 1; min-width: 220px; background: var(--card2); color: var(--fg);
+    border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; font-size: 13px; outline: none;
+  }
+  input[type=text]:focus { border-color: var(--acc); }
+  button {
+    background: var(--card2); color: var(--fg); border: 1px solid var(--line);
+    border-radius: 8px; padding: 8px 14px; font-size: 13px; cursor: pointer; white-space: nowrap;
+  }
+  button:hover { border-color: var(--acc); }
+  button.primary { background: var(--acc); border-color: var(--acc); color: #fff; }
+  button.primary:hover { filter: brightness(1.1); }
+  button.danger { border-color: rgba(255,107,107,.55); color: var(--err); }
+  button.danger:hover { border-color: var(--err); background: rgba(255,107,107,.1); }
+  button:disabled { opacity: .5; cursor: default; }
+  .mono { font-family: ui-monospace, Consolas, monospace; font-size: 12px; }
+  .kv { color: var(--dim); font-size: 12px; margin: 2px 0; word-break: break-all; }
+  .kv b { color: var(--fg); font-weight: 500; }
+  .status { font-size: 12px; min-height: 18px; margin: 4px 0 0; }
+  .status.ok { color: var(--ok); } .status.err { color: var(--err); } .status.warn { color: var(--warn); }
+
+  /* 上传区 */
+  #dropzone {
+    border: 1.5px dashed var(--line); border-radius: 10px; padding: 22px 12px; text-align: center;
+    color: var(--dim); cursor: pointer; transition: border-color .15s, background .15s;
+  }
+  #dropzone.over { border-color: var(--acc); background: rgba(76,141,255,.08); color: var(--fg); }
+  .up-item {
+    background: var(--card2); border: 1px solid var(--line); border-radius: 8px;
+    padding: 8px 10px; margin-top: 8px;
+  }
+  .up-name { font-size: 13px; word-break: break-all; }
+  .up-meta { color: var(--dim); font-size: 12px; }
+  .bar { height: 5px; background: #2c333d; border-radius: 3px; margin-top: 6px; overflow: hidden; }
+  .bar > i { display: block; height: 100%; width: 0; background: var(--acc); border-radius: 3px; transition: width .2s; }
+  .bar.done > i { background: var(--ok); } .bar.fail > i { background: var(--err); }
+
+  /* 传输列表 */
+  .item {
+    display: flex; align-items: center; gap: 10px; padding: 9px 10px; margin-top: 8px;
+    background: var(--card2); border: 1px solid var(--line); border-radius: 8px;
+  }
+  .badge {
+    flex: none; font-size: 11px; padding: 2px 8px; border-radius: 999px;
+    background: #2c333d; color: var(--dim); border: 1px solid var(--line);
+  }
+  .badge.in { color: var(--ok); border-color: rgba(62,207,142,.4); }
+  .badge.out { color: var(--acc); border-color: rgba(76,141,255,.4); }
+  .it-main { flex: 1; min-width: 0; }
+  .it-name { font-size: 13px; word-break: break-all; }
+  .it-meta { color: var(--dim); font-size: 12px; word-break: break-all; }
+  .it-acts { display: flex; gap: 6px; flex: none; }
+  .it-acts button { padding: 5px 10px; font-size: 12px; }
+  .empty { color: var(--dim); text-align: center; padding: 18px 0; font-size: 13px; }
+
+  /* 浮动提示 */
+  #toasts { position: fixed; right: 16px; top: 16px; z-index: 99; display: flex; flex-direction: column; gap: 8px; }
+  .toast {
+    background: #232a33; border: 1px solid var(--line); color: var(--fg);
+    border-radius: 10px; padding: 9px 14px; font-size: 13px; max-width: 340px;
+    box-shadow: 0 6px 22px rgba(0,0,0,.35); animation: pop .18s ease-out;
+  }
+  .toast.ok { border-color: rgba(62,207,142,.5); } .toast.err { border-color: rgba(255,107,107,.5); }
+  @keyframes pop { from { opacity: 0; transform: translateY(-6px); } to { opacity: 1; transform: none; } }
+  footer { color: var(--dim); font-size: 12px; padding: 4px 2px 24px; }
+  select {
+    background: var(--card2); color: var(--fg); border: 1px solid var(--line);
+    border-radius: 8px; padding: 8px 10px; font-size: 13px; outline: none;
+  }
+  /* 确认弹窗（一键清理） */
+  #modalMask {
+    position: fixed; inset: 0; background: rgba(0,0,0,.5); z-index: 120;
+    display: none; align-items: center; justify-content: center;
+  }
+  #modalMask.show { display: flex; }
+  .modal {
+    background: var(--card); border: 1px solid var(--line); border-radius: 12px;
+    padding: 18px 20px; width: min(420px, 92vw); box-shadow: 0 12px 40px rgba(0,0,0,.45);
+  }
+  .modal h3 { margin: 0 0 8px; font-size: 15px; }
+  .modal p { margin: 6px 0; color: var(--dim); font-size: 13px; line-height: 1.7; }
+  .modal p b { color: var(--err); font-weight: 600; }
+  .modal .row { justify-content: flex-end; margin-top: 14px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>🗂 微信助手 · NAS 中转服务器</h1>
+    <span class="sub">v5.7</span>
+    <span class="sp"></span>
+    <span id="apiBase" class="sub mono"></span>
+    <span id="statusDot" class="dot" title="侧车连接状态"></span>
+  </header>
+
+  <!-- ① 中转目录：自定义目录 + 在 NAS 上建文件夹 -->
+  <section class="card">
+    <h2>① NAS 中转目录</h2>
+    <div class="kv">当前目录：<b id="cfgDir" class="mono">读取中…</b></div>
+    <div class="kv">NAS 宿主路径：<b id="cfgHost" class="mono">—</b>
+      <button id="btnCopyHost" title="复制 NAS 宿主路径">复制</button>
+    </div>
+    <div class="kv">占用：<b id="cfgUsage">读取中…</b></div>
+    <div class="row">
+      <input type="text" id="cfgIn" placeholder="新目录（容器内 /config/... 或 NAS 宿主 /vol3/@appdata/wechat/data/... 均可）" spellcheck="false">
+      <button id="btnSaveCfg" class="primary">切换目录</button>
+      <button id="btnDefaultCfg">回到 /config/relay</button>
+    </div>
+    <div class="row">
+      <input type="text" id="mkdirIn" placeholder="在当前目录下新建文件夹，例如 2026-12 报表" spellcheck="false">
+      <button id="btnMkdir">＋ 新建文件夹</button>
+    </div>
+    <div class="row">
+      <button id="btnOpenDir" title="在下方「③ 中转文件」里打开当前目录的文件清单">📂 打开（列出文件）</button>
+      <button id="btnClean" class="danger" title="删除中转目录里的全部文件（带确认）">🗑 一键清理</button>
+    </div>
+    <div id="cfgStatus" class="status"></div>
+    <p class="hint">切换 / 新建目录时侧车会自动在 NAS 上 <span class="mono">mkdir -p</span> 创建（含多级），目录必须落在 <span class="mono">/config</span>（即 NAS <span class="mono">/vol3/@appdata/wechat/data</span>）以内。</p>
+  </section>
+
+  <!-- ② 上传 -->
+  <section class="card">
+    <h2>② 上传到中转目录</h2>
+    <div id="dropzone">把文件拖到这里 · 或点击选择 · 或在页面里 Ctrl+V 粘贴文件</div>
+    <input type="file" id="filePicker" multiple style="display:none">
+    <div id="upQueue"></div>
+    <p class="hint">文件会存入 NAS 中转目录（并进入微信文件暂存区），<b>不会自动发送给微信</b>——要发给聊天窗口请用飞牛客户端里的拖拽 / 粘贴。</p>
+  </section>
+
+  <!-- ③ 浏览 / 下载 -->
+  <section class="card">
+    <h2>③ 中转文件（双向传输清单）</h2>
+    <div class="row">
+      <button id="btnRefresh" class="primary">⟳ 刷新</button>
+      <button id="btnAuto">自动刷新：开（30s）</button>
+      <input type="text" id="searchIn" placeholder="按文件名过滤…" style="max-width:220px">
+      <select id="kindFilter">
+        <option value="">全部方向</option>
+        <option value="in">微信 → NAS</option>
+        <option value="out">本机/网页 → NAS</option>
+      </select>
+      <span class="sp"></span>
+      <span id="listStatus" class="sub"></span>
+    </div>
+    <div id="fileList"><div class="empty">加载中…</div></div>
+    <p class="hint">清单来自侧车 <span class="mono">/api/transfers</span>（双向历史，最近 500 条）；「下载」走 <span class="mono">/api/relay/file</span>，文件已被删除时会 404。</p>
+  </section>
+
+  <footer>
+    NAS 版微信助手（中转服务器）= 本页 + 宿主侧车既有接口。只挂不发：任何操作都不会代发微信消息；
+    端口约定：https 页面 → 侧车 :6084，http 页面 → 侧车 :6082；侧车开了访问令牌时在网址后加 <span class="mono">?t=&lt;token&gt;</span>。
+  </footer>
+</div>
+<div id="modalMask">
+  <div class="modal">
+    <h3 id="modalTitle">确认清理中转目录？</h3>
+    <p id="modalBody">将删除中转目录里的全部文件。</p>
+    <div class="row">
+      <button id="modalCancel">取消</button>
+      <button id="modalOk" class="danger">确认清理</button>
+    </div>
+  </div>
+</div>
+<div id="toasts"></div>
+<script src="./wxrelay.js?v=5.7.0"></script>
+</body>
+</html>

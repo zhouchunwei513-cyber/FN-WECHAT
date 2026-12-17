@@ -1,0 +1,18 @@
+#!/bin/bash
+set -o pipefail
+SELF_DIR="$(cd "$(dirname "$0")/.." 2>/dev/null && pwd -P)"
+APPDEST="${TRIM_APPDEST:-}"
+[ -n "$APPDEST" ] || APPDEST="$SELF_DIR/target"
+PKGVAR="${TRIM_PKGVAR:-}"
+[ -n "$PKGVAR" ] || PKGVAR="$SELF_DIR/var"
+mkdir -p "$PKGVAR" 2>/dev/null
+LOG="$PKGVAR/info.log"
+log(){ echo "[$(date +%F\ %T)] $*" >> "$LOG"; }
+log "config_callback: start"
+if docker inspect --type container wechat-lx >/dev/null 2>&1; then
+  log "config_callback: 配置变化，后台重启服务"
+  (setsid bash "$SELF_DIR/cmd/main" restart >> "$PKGVAR/info.log" 2>&1 &)
+else
+  log "config_callback: 容器未运行，忽略"
+fi
+exit 0

@@ -1,0 +1,33 @@
+[
+    {
+        "stepTitle": "微信 · 访问端口",
+        "items": [
+            {
+                "type": "text",
+                "field": "wizard_port",
+                "label": "访问端口",
+                "helpText": "飞牛客户端点图标会打开 http://飞牛IP:该端口 ，直接就是微信画面。默认 6080；同机还会占用 +1（https 画面）、+2（文件/剪贴板侧车）、+3（内部接口）。",
+                "initValue": "6080",
+                "rules": [
+                    {
+                        "required": true,
+                        "message": "请填写端口号"
+                    }
+                ]
+            }
+        ]
+    },
+    {
+        "stepTitle": "微信 · 数据目录",
+        "items": [
+            {
+                "type": "text",
+                "field": "wizard_data_dir",
+                "label": "数据目录（可留空）",
+                "helpText": "留空使用默认目录 /vol3/@appdata/wechat/data 。聊天记录、登录态都在这里，重装应用不会丢（除非手动删）。",
+                "initValue": "",
+                "rules": []
+            }
+        ]
+    }
+]
