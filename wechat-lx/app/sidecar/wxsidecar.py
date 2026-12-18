@@ -563,7 +563,8 @@ def bubbles_list(maxage=1.2, force=False):
         if role in ('menu item', 'popup menu'):
             menus.append({'role': role, 'name': nm, 'x': r[0], 'y': r[1], 'w': r[2], 'h': r[3]})
             continue
-        if len(r) < 4 or r[0] < 290 or r[1] < 70:
+        # v5.10：消息区 list item 的 rect 是整行（x=221 起、首条 y=52），旧阈值 290/70 把所有气泡都滤掉了
+        if len(r) < 4 or r[0] < 200 or r[1] < 30:
             continue
         if nm.startswith(FILE_PREFIX):
             parts = [x for x in nm.split(chr(10)) if x.strip()]
@@ -806,6 +807,11 @@ try:
             if W >= 700 and H >= 400:
                 continue
             if W < 40 or H < 25:
+                continue
+            # v5.10：绝不动真对话框（选择文件/另存为 600x418 type=DIALOG）。被 unmap 后
+            # 微信的模态循环还在，主窗整块变「点不动」（12-18 实测：发送对话框被扫走后按钮全失灵）
+            tp = (run('xprop -id ' + wid + ' _NET_WM_WINDOW_TYPE 2>/dev/null') or '').upper()
+            if 'DIALOG' in tp or (W >= 480 and H >= 320):
                 continue
             inside = (X - 6) <= res['px'] <= (X + W + 6) and (Y - 6) <= res['py'] <= (Y + H + 6)
             res['cands'].append({'id': wid, 'rect': [X, Y, W, H], 'inside': inside})
@@ -1595,6 +1601,51 @@ def click_send_btn(wid, x, y, ww, hh):
     return cx, cy
 
 
+def wx_btn_ref(name_sub):
+    """v5.9（2026-12-18）：在微信主窗无障碍树里按名字找「可点」按钮的 ref（如「发送文件」）。
+    返回 (pelorus 窗口号, ref)，找不到返回 (None, None)。带 [no position] / disabled 的行不算。"""
+    wid = pelorus_main()
+    if not wid:
+        return None, None
+    txt = look(wid)
+    for line in (txt or '').splitlines():
+        if 'button "' not in line or name_sub not in line:
+            continue
+        if 'no position' in line or 'disabled' in line:
+            continue
+        m = re.search(r'\[(e\d+)\]', line)
+        if m:
+            return wid, m.group(1)
+    return None, None
+
+
+def pelorus_click_ref(ref):
+    try:
+        r = api_post('/api/pelorus/tool', {'name': 'click', 'arguments': {'ref': ref}}, timeout=30)
+        log('pelorus click ' + str(ref) + ' -> ' + str(r)[:200])
+        return True
+    except Exception as ex:
+        log('pelorus click ' + str(ref) + ' failed: ' + repr(ex))
+        return False
+
+
+def open_send_dialog(wid, x, y, ww, hh):
+    """v5.9：打开「发送文件」对话框。先点无障碍 ref（按钮位置随窗口/布局变，硬编码坐标 12-18 实测点空），
+    找不到 ref 或没弹出才退回旧坐标点击。返回 (dlg_id or None, how)。"""
+    cx = x + BTN_X
+    cy = y + hh - BTN_DY
+    _w, ref = wx_btn_ref(chr(21457) + chr(36865) + chr(25991) + chr(20214))
+    if ref and pelorus_click_ref(ref):
+        dlg = wait_dialog(6.0)
+        if dlg is not None:
+            return dlg, 'ref ' + ref
+        log('ref click on send-file button opened no dialog; fallback to coords')
+    sh('wmctrl -i -a ' + wid + ' ; sleep 0.5', timeout=30)
+    sh('xdotool mousemove ' + str(cx) + ' ' + str(cy) + ' click 1', timeout=30)
+    dlg = wait_dialog(6.0)
+    return dlg, 'xy ' + str(cx) + ',' + str(cy)
+
+
 def wait_dialog(seconds=6.0):
     end = time.time() + seconds
     while time.time() < end:
@@ -1607,8 +1658,10 @@ def wait_dialog(seconds=6.0):
 
 def fill_path(path, mode='paste', dlg=None):
     # 关键：先把焦点给「选择文件」对话框，否则 ctrl+v 会粘到微信输入框里（表现为输入框出现一行路径文本）
+    # v5.9：dlg 是 pelorus 窗口号、不是 X11 窗口 id（wmctrl -i -a 44 是空操作），改用 look(dlg) 把对话框提到前台
     if dlg:
-        sh('wmctrl -i -a ' + str(dlg) + ' ; sleep 0.5', timeout=30)
+        look(dlg)
+        time.sleep(0.4)
     if mode == 'type':
         sh('xdotool key --clearmodifiers ctrl+a', timeout=30)
         sh('xdotool type --delay 150 ' + shell_q(path) + ' ; sleep 0.8', timeout=90)
@@ -1636,10 +1689,22 @@ def wait_path_filled(dlg, path, secs=2.5):
 
 
 def dismiss_dialogs():
+    """关掉残留的「选择文件/另存为」对话框：优先点无障碍里的「取消」按钮（v5.10，盲发 Return 会触发「文件未找到」弹框）。"""
     for i in range(3):
-        if not dialog_ids():
+        ds = dialog_ids()
+        if not ds:
             return True
-        sh('xdotool key --clearmodifiers Return ; sleep 0.5 ; xdotool key --clearmodifiers Escape ; sleep 0.6', timeout=30)
+        for wid, _t in ds:
+            hit = None
+            for ref, desc in save_look_refs(look(wid)):
+                if re.search(r'button|按钮', desc, re.I) and ('取消' in desc or 'Cancel' in desc):
+                    hit = ref
+                    break
+            if hit:
+                pelorus_click_ref(hit)
+            else:
+                sh('xdotool key --clearmodifiers Escape', timeout=30)
+        time.sleep(0.8)
     return not dialog_ids()
 
 def pick_watch():
@@ -1696,6 +1761,39 @@ def send_file(name):
         PICK['pending'] = False
 
 
+def send_pick_open(refs):
+    """「选择文件」对话框里的「打开」按钮（排除取消）。"""
+    for ref, desc in refs:
+        if not re.search(r'button|按钮', desc, re.I):
+            continue
+        if '取消' in desc or 'Cancel' in desc:
+            continue
+        if re.search(r'(打开|Open)', desc):
+            return (ref, desc)
+    return None
+
+
+def send_fill_ref(dlg, path):
+    """v5.10：用 pelorus 无障碍把路径填进「选择文件」对话框（替代 xdotool 粘贴，焦点不丢）。
+    成功（点掉「打开」让对话框关闭）返回 True。"""
+    txt = look(dlg)
+    refs = save_look_refs(txt)
+    fld = save_pick_field(refs)
+    log('send: look len=' + str(len(txt)) + ' field=' + repr(fld))
+    if not fld:
+        return False
+    r = save_tool('type', {'ref': fld[0], 'text': path, 'replace': True})
+    log('send: type ref=' + fld[0] + ' -> ' + str(r)[:120])
+    time.sleep(0.5)
+    if not wait_path_filled(dlg, path, 2.0):
+        log('send: ref type not confirmed in dialog ' + str(dlg))
+        return False
+    # 实测（v5.10）：点「打开」按钮不会关闭对话框，回车才会确认路径
+    sh('xdotool key Return', timeout=30)
+    time.sleep(1.2)
+    return True
+
+
 def _send_file(name):
     path = '/config/Desktop/' + name
     set_job(stage='send', pct=8, msg='正在定位微信窗口', ok=None, name=name, step='start ' + name)
@@ -1710,53 +1808,53 @@ def _send_file(name):
     if before and send_btn_state(before) is None:
         set_job(stage='fail', pct=0, msg='当前没有打开的会话，请先在微信里点开一个聊天窗口', ok=False, step='no chat open')
         return False
-    cx = x + BTN_X
-    cy = y + hh - BTN_DY
-    set_job(pct=30, msg='正在打开发送文件对话框', step='click ' + str(cx) + ',' + str(cy))
-    sh('xdotool mousemove ' + str(cx) + ' ' + str(cy) + ' click 1', timeout=30)
-    dlg = wait_dialog(6.0)
+    set_job(pct=30, msg='正在打开发送文件对话框', step='open send-file dialog')
+    dlg, how = open_send_dialog(wid, x, y, ww, hh)
+    log('send dialog ' + str(dlg) + ' via ' + str(how))
     if dlg is None:
         set_job(stage='fail', pct=0, msg='没能打开选择文件对话框（微信可能不在前台）', ok=False, step='no dialog')
         return False
     attached = False
-    modes = ['paste', 'type']
+    modes = ['ref', 'paste', 'type']
     for i, mode in enumerate(modes):
         set_job(pct=45, msg='对话框已打开，正在填入路径' + ('（重试）' if i else ''), step='dialog ' + str(dlg) + ' ' + mode)
-        used = fill_path(path, mode, dlg=dlg)
-        if not wait_path_filled(dlg, path, 3.0):
-            log('fill not confirmed in dialog ' + str(dlg) + ' mode=' + used)
-            set_job(pct=50, msg='路径没填进对话框，正在重试', step='fill-unconfirmed ' + used)
-            dismiss_dialogs()
-            used = None
-        if used:
-            sh('xdotool key Return', timeout=30)
-            time.sleep(1.3)
+        used = None
+        if mode == 'ref':
+            used = 'ref' if send_fill_ref(dlg, path) else None
+            if not used:
+                log('send: ref fill failed in dialog ' + str(dlg))
+        else:
+            used = fill_path(path, mode, dlg=dlg)
+            if not wait_path_filled(dlg, path, 3.0):
+                log('fill not confirmed in dialog ' + str(dlg) + ' mode=' + str(used))
+                set_job(pct=50, msg='路径没填进对话框，正在重试', step='fill-unconfirmed ' + str(used))
+                used = None
+            if used:
+                sh('xdotool key Return', timeout=30)
+                time.sleep(1.3)
         if not dialog_ids():
             # 对话框关了：用「发送」按钮是否可用判断是否真的挂上了（待发附件不会出现在无障碍文本里）
             after = chat_text()
             if send_btn_state(after) is True:
                 attached = True
-                set_job(pct=70, msg='文件已挂到输入框', step='attached (' + used + ')')
+                set_job(pct=70, msg='文件已挂到输入框', step='attached (' + str(used) + ')')
                 break
             if send_btn_state(after) is None:
                 set_job(stage='fail', pct=0, msg='微信没有打开的会话，请先点开一个聊天', ok=False, step='no chat after attach')
                 return False
-            log('attach try ' + str(i) + ': dialog closed but send button still disabled (' + used + ')')
-            set_job(pct=50, msg='文件没挂上，正在重试', step='retry after ' + used)
+            log('attach try ' + str(i) + ': dialog closed but send button still disabled (' + str(used) + ')')
+            set_job(pct=50, msg='文件没挂上，正在重试', step='retry after ' + str(used))
         else:
             log('attach try ' + str(i) + ': dialog still open, dialogs=' + str([d[1] for d in dialog_ids()]))
-            set_job(pct=50, msg='路径没被接受，正在重试', step='dialog still open after ' + used)
+            set_job(pct=50, msg='路径没被接受，正在重试', step='dialog still open after ' + str(used))
             dismiss_dialogs()
         if i == len(modes) - 1:
             break
-        sh('wmctrl -i -a ' + wid + ' ; sleep 0.5', timeout=30)
-        sh('xdotool mousemove ' + str(cx) + ' ' + str(cy) + ' click 1', timeout=30)
-        dlg = wait_dialog(6.0)
+        time.sleep(0.6)
+        dlg, how = open_send_dialog(wid, x, y, ww, hh)
         if dlg is None:
             time.sleep(1.0)
-            sh('wmctrl -i -a ' + wid + ' ; sleep 0.4', timeout=30)
-            sh('xdotool mousemove ' + str(cx) + ' ' + str(cy) + ' click 1', timeout=30)
-            dlg = wait_dialog(6.0)
+            dlg, how = open_send_dialog(wid, x, y, ww, hh)
         if dlg is None:
             break
     if not attached:
@@ -2982,7 +3080,12 @@ class H(BaseHTTPRequestHandler):
                     self._send(404, {"ok": False, "reason": "file not in desktop: " + name})
                     return
                 ok = send_file(name)
-                self._send(200 if ok else 502, {"ok": bool(ok), "name": name, "job": job_dict()})
+                jb = job_dict()
+                # v5.9：失败时把 job.msg 一并放进 reason —— 客户端拿它显示真实原因，
+                # 不再把「侧车内部没成功」误报成「微信容器未运行（HTTP 502）」
+                self._send(200 if ok else 502, {"ok": bool(ok), "name": name,
+                                                "reason": "" if ok else (jb.get("msg") or ""),
+                                                "job": jb})
             elif p == "/api/clip/probe":
                 try:
                     info = json.loads(body.decode("utf-8", "replace") or "{}")

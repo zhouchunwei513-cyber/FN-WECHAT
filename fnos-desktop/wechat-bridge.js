@@ -310,6 +310,12 @@ function classifyFailure(phase, info) {
     level = 'permission';
     err = '没有权限访问（' + (st ? 'HTTP ' + st : '权限不足') + '）';
     hint = '请检查中转目录是否存在、当前用户有没有写入权限；可在助手面板「中转设置」换一个可写目录。';
+  } else if (phase === 'send' && st === 502 && raw) {
+    // v5.9（2026-12-18）：/api/send 的 502 是侧车「没把文件挂进微信输入框」，不是容器没起来 ——
+    // 有 raw（侧车 job.msg）时按微信侧失败报，别再说「微信容器未运行」
+    level = 'wechat';
+    err = '微信没有完成发送：' + raw;
+    hint = '请确认微信已登录、窗口在前台并打开了一个聊天，然后再点一次重试。';
   } else if (st === 502 || st === 503 || st === 504) {
     level = 'container';
     err = '微信容器未运行或未就绪（HTTP ' + st + '）';
@@ -1725,9 +1731,10 @@ class WeChatBridge {
         log('info', 'send.trigger', { name: nm, status: last.status });
         sendXfers(win, { kind: 'send', name: nm, pct: 100, phase: 'sent' });
       } else {
+        const jmsg = (last && last.json && last.json.job && last.json.job.msg) || '';
         const c = classifyFailure('send', {
           status: last && last.status,
-          err: (last && last.err) || (last && last.json && last.json.reason) || '',
+          err: jmsg || (last && last.err) || (last && last.json && last.json.reason) || '',
         });
         log('warn', 'send.trigger-fail', { name: nm, status: last && last.status, reason: c.raw, hint: c.hint });
         sendXfers(win, { kind: 'send', name: nm, pct: 0, phase: 'failed', err: c.err, hint: c.hint, level: c.level, raw: c.raw });

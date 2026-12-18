@@ -1,3 +1,24 @@
+## v5.10.0（2026-12-18）
+
+- **修「发送还是有问题 / 微信工具栏按钮点不动」**（用户 m01330/m01337/m01352）：
+  - 根因 1（按钮点不动）：自家 popup 清扫器（每 1.5s）把弹出的模态对话框（「选择文件」/「另存为」600x418、`_NET_WM_WINDOW_TYPE_DIALOG`）也 xdotool unmap 掉了 → X 模态抓取留在主窗上，微信整个窗口点不动。修：清扫器跳过 `*_DIALOG` 类型及 ≥480x320 的窗口，只清残留小 popup。
+  - 根因 2（发送还是不行）：`dismiss_dialogs()` 盲发 Return/Escape 关对话框，在「选择文件」框里触发「文件未找到」模态框；改为优先用 pelorus 无障碍点对话框里的「取消」按钮。
+  - 根因 3（填路径失败）：`send_fill_ref()` 里用 pelorus 点「打开」按钮不生效（+click 后对话框仍开）；实测输入进「文件名称」后 `xdotool key Return` 才确认路径；同时修掉 `'attached (' + used + ')'` 的 TypeError（used 是 tuple）。
+  - 新增 `send_fill_ref()` / `send_pick_open()`（v5.10）：先 `look(dlg)` 找「文件名称：」输入框 ref → `type` 填路径 → `wait_path_filled` → 回车确认；失败再走 xclip 粘贴兜底。
+  - `/api/bubbles`：消息区 list item 的 rect 是整行（x=221 起、首条 y=52），旧阈值 `r[0]<290 or r[1]<70` 把所有气泡都滤掉了（拖到本机/取图片视频全部失败）→ 改为 `r[0]<200 or r[1]<30`。
+  - 实测（真机 1086x576，文件传输助手）：`POST /api/send?name=zz-测试3.txt` → steps `open send-file dialog → dialog 5 ref → attached (ref) → staged`，`ok:true`；回车后消息列表出现 `文件 zz-测试3.txt 17B`；`/api/bubbles` 返回 3 条文件气泡；点「发送表情」正常弹出面板（工具栏已恢复响应）。
+  - 部署：侧车 `wxsidecar.py` md5 `4323b700d2d7eb88fa0247f81cde7de1`（`/vol3/@appcenter/wechat/sidecar/wxsidecar.py`），6082 `/health` ok。
+
+## v5.9.0（2026-12-18）
+
+- **修「在客户端粘贴/复制/拖拽文件到微信都报 502 发送失败」**（用户 m00797/m00799）：
+  - 根因：`_send_file()` 用硬编码坐标（`WX_SEND_BTN_X=400`、`BTN_DY=32` → 1086x576 下 (400,544)）点微信工具栏「发送文件」，实际按钮在 ≈(322,544)；点击落空 → `wait_dialog(6)` 超时 → `job fail 没能打开选择文件对话框` → `/api/send` 回 502。
+  - 修：新增 `wx_btn_ref()`（在 pelorus 无障碍树里找 `button "发送文件"` 的 ref，排除 `[no position]` / disabled）、`pelorus_click_ref()`、`open_send_dialog()`；`_send_file` 首次与重试都走 `open_send_dialog`（先 ref 点击，找不到 ref 或没弹出再退回旧坐标点击）。
+  - 修：`fill_path()` 不再把 pelorus 窗口号当 X11 id 传给 `wmctrl -i -a`（空操作），改用 `look(dlg)` 把「选择文件」对话框提到前台。
+  - 修：`/api/send` 失败回执补 `reason`（= `job.msg`），客户端据此显示真实原因，不再误报「微信容器未运行（HTTP 502）」。
+  - 实测（真机 1086x576，文件传输助手）：`POST /api/send?name=wxfix-test.txt` → `open send-file dialog → dialog 3 paste → attached (paste) → staged`，10.8s，`ok:true`；回车后消息列表出现 `文件 wxfix-test.txt 12B`，输入框清空、发送按钮回 disabled。
+  - 部署：侧车 md5 `eb7894b54bb67351110834648bfaeaf7`（`/vol3/@appcenter/wechat/sidecar/wxsidecar.py`），6082 `/health` ok。
+
 ## v5.5.4（2026-12-11）
 
 - 抓屏脚本（wx_span / wx_menuclick）改为**动态读 xrandr 分辨率**并删除旧 raw 文件：客户端窗口尺寸变化后（如 1088x592）原来命中的是**上一帧残留文件**，导致像素差分恒为 0（右键「菜单没弹」的假象）。现在按实际分辨率抓屏、校验文件字节数。
