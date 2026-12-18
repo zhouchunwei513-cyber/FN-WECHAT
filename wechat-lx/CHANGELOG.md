@@ -1,3 +1,47 @@
+## v5.10.5（2026-12-18）
+
+- **修「首次安装卡在第一步：连接镜像仓库 403 Forbidden」**（论坛 tid=75617 用户反馈截图）：
+  - 根因：底座镜像走加速站 `ghcr.chenby.cn`（Cloudflare 前置），它把 Python urllib 默认 UA `Python-urllib/3.x` 一律 403（实测同一 token：curl UA → 200，`Python-urllib/3.11` → 403）；`app/vm/setup.py` 的 `http_json()` / `fetch_bytes()` 没设 User-Agent → 第一步 `manifests/latest` 直接 403 失败。
+  - `app/vm/setup.py`：新增 `_mk_req()`，所有 urllib 请求带 `User-Agent: wechat-lx-setup/5.10.5 (+https://github.com/zhouchunwei513-cyber/FN-WECHAT)`；镜像仓库加 fallback `REGISTRIES = [ghcr.chenby.cn, ghcr.io]`（先加速站，失败自动换 ghcr.io 直连并写日志；全失败报「镜像仓库都连不上（…）：<err>」）；`pull_blob(..., registry=None)` 跟随选中的仓库。
+  - 实测：`ghcr_token()` → 两个仓库 `manifests/latest` 均 200（修前镜像站 Python UA 403）。
+  - 本包同时带上 v5.10.1~v5.10.4 的修复（1G 上限预检、上传进度跟踪、操作日志 + 进度卡拖动、分辨率对账自愈）与 webroot 5.5.1（`index.html`）。
+
+## v5.10.4（2026-12-18）
+
+- **修「鼠标落点比肉眼高 ~31px」**（用户 13:58 截图：「鼠标停到下面的红框位置才能触发上面红框中的按钮」）：
+  - 根因：Selkies 初始分辨率取 `window.innerHeight`=611（取偶 610），而客户端自绘标题栏给 body `translateY(34px)+height:calc(100vh-34px)`，把 `.video-container` 压成 1086x577 → 远端 1086x610 的画面被 CSS 纵向压进 577（×0.946）；`webrtcInput.m` 仍是恒等映射且 `streamResolutionDiverged=false`（不纠偏）→ 客户端 y 直接减 34 当远端 y，落点整体高约 31px。
+  - webroot `fnos-drop.js`：新增 `__wxResSync(why)` / `window.__wxResSync` —— 比对 `videoCanvas.width/height`（流缓冲）与 `.video-container` 取偶尺寸，差 >2px 就 `window.dispatchEvent(new Event('resize'))` 触发 Selkies `handleResizeUI` 按容器重算分辨率并向服务端重新协商（1086x610 → 1086x576）；4s 冷却、最多 12 次；boot 后 1.5s/5s + 每 1.5s 轮询（15 分钟）。
+  - `index.html`：`helper.css?v=5.5.1`、`fnos-drop.js?v=5.5.1`。
+  - 部署：`/vol3/@appcenter/wechat/vm/webroot/`（fnos-drop.js md5 `2766a7047c9468444cbd33496e271001`）；**微信页面要刷新一次（或重开客户端窗口）才生效**。
+
+## v5.10.3（2026-12-18）
+
+- **操作日志 + 进度卡片可拖动**（用户 13:46：「增加日志的记录，记录所有在微信上的操作，判断成功或者失败，另外进度条消息框能不能做成可拖动调整位置」）：
+  - 侧车 `wxsidecar.py`：新增 `oplog(op, ok, arg, msg, ms)` → `<DATA>/oplog.jsonl`（一行一条 JSON，>400KB 自动裁到 2000 行）+ `oplog_read(limit, only_fail)` + `GET /api/oplog?limit=200&only_fail=1`（新的在前）。`_send()` 里挂 `_oplog_note()`：`OP_LABEL` 表内的真操作自动记一条（发送文件到微信 / 存文件到 NAS 中转 / 粘贴文字 / 粘贴图片 / 读取微信剪贴板 / 取剪贴板文件 / 读微信消息里的文件 / 下载微信收到的文件 / 拖出微信气泡文件 / 设置 NAS 中转目录 / 清理 NAS 中转目录 / 下载中转文件 / 下载队列文件 / 处理下载队列 / 取消微信选文件），成功判定取回执 `ok` 且 HTTP<400，耗时 `ms` 取 `_t0` 到响应；轮询接口（/api/send/job、/api/handoff、/api/transfers 等）不记。
+  - 后台操作也记：`hoff_scan()` 收到微信文件 → 「收到微信文件」；`save_handle()` 另存为成功/失败 → 「另存为（微信文件）」；`watch_wx_upload()` 上传完成/超时 → 「微信上传文件」。
+  - webroot `fnos-drop.js` + `helper.css`：助手面板新增第 3 个页签「操作日志」（`loadOplog()` / `renderOplog()`，200 条；成功绿 / 失败红徽标 + 时间 + 参数 + 耗时 + 说明；打开该页签 3s 自动刷新，另有「⟳ 刷新日志」按钮）。
+  - 进度卡片可拖动：标题行改成 `.wxh-card-head`（flex，左侧 `⠿` `.wxh-grip` 把手 + 标题文字），按住 ⠿ 拖动整叠卡片（`progClampPos / progApplyPos / progLoadPos / progSavePos`，位置存 `localStorage['wxh-prog-pos']`，窗口缩放自动夹回屏内）；标题文字与 drag-out（拖出文件）逻辑不变。
+  - 部署：侧车 md5 `e243a922b00940cf54f774a69e379643`、`fnos-drop.js` `a85a94d7fdefb65904e4537560cd8d24`、`helper.css` `ec5adbc2515af8eec9254bfc02a5444f`（`/vol3/@appcenter/wechat/…`，侧车已重启，6081 服务出来的 webroot md5 一致；`/api/oplog` 实测写入「设置 NAS 中转目录」ok:true 59ms）。
+  - 注意：微信页面是已经打开的，**刷新一次微信页面（或重开客户端）**才看得到新页签 / 新 ⠿ 把手。
+
+## v5.10.2（2026-12-18）
+
+- **跟微信自己的「正在上传 NN%」**（用户 13:08：「微信是先在输入框放文件，按发送后显示正在上传」→ 选 A「补『正在上传』状态跟踪」）：
+  - 侧车 `wxsidecar.py`：`_send_file()` 挂进输入框（staged）后起后台线程 `watch_wx_upload()`，约 1.2s 轮询 `chat_text()`，读微信消息列表里自报的上传行（`文件 进度: NN% <name> <大小> 上传中`）→ `set_job(stage='upload', pct=NN, msg='微信正在上传 NN%')`；进度行消失且消息气泡落地 → `stage='done' … '已发送：<name>（微信上传完成）'`；没落地 → `已交给微信上传，但没看到完成提示，请到微信里看一眼`；挂上后 300s 没按回车就静默退出，保持原「已放入输入框，按回车发送」。
+  - webroot `fnos-drop.js`：新增 `watchWxUpload(name, cid, retry)`（1s 轮询 `/api/send/job`：`upload` → 卡片「微信正在上传 NN%」、`done` → 「已发送 ✓」、`fail` → 失败卡）；四条发送链路（桥 `xferEvent('send')`、`poll()`、`doSelfUpload()`、`sendOne()`）挂进输入框后都不再结束卡片、继续跟到发送完成；`poll()` 总时长 120s → 30 分钟。
+  - 实测（真机 1086x576，文件传输助手，68.9MB PDF）：`POST /api/send` 9.1s 200（staged）→ 回车 → job 依次 `upload 16/35/47/58/72/83/97%` → 23.3s `done 已发送：2022年学府街东口站供热设施改迁送审资料.pdf（微信上传完成）`。
+  - 部署：侧车 md5 `f31f5c319da87f1c2dec47586875295f`、`fnos-drop.js` md5 `87d0354bc7626de3d2ed3c7e4ad2b59a`（`/vol3/@appcenter/wechat/…`，侧车已重启，6082 `/api/send/job` ok）。
+
+## v5.10.1（2026-12-18）
+
+- **修「大文件发送失败但原因不明」**（用户 12:19 截图：结算资料扫描.zip 1.19 GB 上传成功、送进微信失败，客户端只说 502）：
+  - 根因：微信硬上限 1 G —— >1G 的文件选进「选择文件」对话框回车后，微信弹一个自己的模态提示框（pelorus: `app_id=wechat`、`modal=True`、`title='wechat'`）「无法发送超过1G的文件」，整屏压住主窗，消息根本不发出去；旧代码既没提前判大小、也不认识这个弹框，只报「没能把文件挂进输入框（路径可能无效）」。
+  - 新增 `WECHAT_MAX_FILE`（默认 1 GiB，`WX_WECHAT_MAX_FILE` 可覆盖）；`_send_file()` 开头按宿主机 `DESKTOP` 里的文件大小预检（注意 path 是给对话框敲的 `/config/Desktop/...`，大小要在宿主机取），超限立即 502 失败：`微信无法发送超过 1G 的文件（当前 1.12 GB），请压缩或分卷后再发`，不再去动对话框。
+  - 新增 `wx_popup_ids()` / `dismiss_wx_popup()`：靠 pelorus 窗口列表认微信自己的模态弹框，用 `xdotool key Escape` 关掉（无障碍树里读不到弹框内容，只能这样）；`_send_file()` 开头、挂载失败、`open_send_dialog()` 重试前都先清一遍。
+  - 挂载后判定：`发送` 按钮晚 1~2s 才可用（65MB PDF 实测）→ 改为 2.4s 轮询；期间若 `wx_popup_ids()` 出现，立刻关框并报「微信弹框提示无法发送（多半是文件超过 1G）」。
+  - 实测（真机 1086x576，文件传输助手）：`POST /api/send?name=结算资料扫描.zip`（1,198,055,805 B）→ 0.0s 502 + 上述文案、无弹框；`POST /api/send?name=wxprobe.txt` → 200「已放入输入框，按回车发送」，回车后消息列表出现 `文件 wxprobe.txt 54B`。
+  - 部署：侧车 md5 `411be800de716fcdb57e44036c8d1c9d`（`/vol3/@appcenter/wechat/sidecar/wxsidecar.py`），6082 `/health` ok。
+
 ## v5.10.0（2026-12-18）
 
 - **修「发送还是有问题 / 微信工具栏按钮点不动」**（用户 m01330/m01337/m01352）：

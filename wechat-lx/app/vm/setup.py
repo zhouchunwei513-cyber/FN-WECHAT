@@ -25,8 +25,13 @@ DEB_URLS = [
     "https://dldir1v6.qq.com/weixin/Universal/Linux/WeChatLinux_x86_64.deb",
 ]
 REGISTRY = "https://ghcr.chenby.cn"
+REGISTRIES = [
+    "https://ghcr.chenby.cn",
+    "https://ghcr.io",
+]
 TOKEN_URL = "https://ghcr.io/token?scope=repository:nickrunning/wechat-selkies:pull&service=ghcr.io"
 REPO = "nickrunning/wechat-selkies"
+UA = "wechat-lx-setup/5.10.5 (+https://github.com/zhouchunwei513-cyber/FN-WECHAT)"
 CHUNK = 16 * 1024 * 1024
 LOCK = threading.Lock()
 STATE = {"phase": "idle", "pct": 0, "msg": "", "detail": ""}
@@ -80,15 +85,21 @@ def deb_size():
         return 0
 
 
+def _mk_req(url, headers=None):
+    """带正常 UA 的请求。Cloudflare 前置的镜像（ghcr.chenby.cn）会 403 掉 Python-urllib 的默认 UA。"""
+    h = {"User-Agent": UA}
+    if headers:
+        h.update(headers)
+    return urllib.request.Request(url, headers=h)
+
+
 def http_json(url, headers=None, timeout=60):
-    req = urllib.request.Request(url, headers=headers or {})
-    with urllib.request.urlopen(req, timeout=timeout) as r:
+    with urllib.request.urlopen(_mk_req(url, headers), timeout=timeout) as r:
         return json.loads(r.read().decode("utf-8"))
 
 
 def fetch_bytes(url, headers=None, timeout=120):
-    req = urllib.request.Request(url, headers=headers or {})
-    with urllib.request.urlopen(req, timeout=timeout) as r:
+    with urllib.request.urlopen(_mk_req(url, headers), timeout=timeout) as r:
         return r.read()
 
 
@@ -119,8 +130,8 @@ def dl_chunk(url, headers, start, end, path, tries=6):
     raise RuntimeError("分块下载失败 %s-%s: %s" % (start, end, last))
 
 
-def pull_blob(digest, size, dest_tar):
-    url = REGISTRY + "/v2/" + REPO + "/blobs/" + digest
+def pull_blob(digest, size, dest_tar, registry=None):
+    url = (registry or REGISTRY) + "/v2/" + REPO + "/blobs/" + digest
     headers = {"Authorization": "Bearer " + TOKEN}
     parts = WORK + "/parts/" + digest.split(":")[1][:16]
     os.makedirs(parts, exist_ok=True)
@@ -178,8 +189,19 @@ def pull_base_image():
         "application/vnd.docker.distribution.manifest.list.v2+json",
         "application/vnd.docker.distribution.manifest.v2+json",
     ])
-    base_url = REGISTRY + "/v2/" + REPO
-    man = http_json(base_url + "/manifests/latest", dict(head, **{"Accept": accept}))
+    reg, man, reg_err = None, None, None
+    for cand in REGISTRIES:
+        try:
+            m = http_json(cand + "/v2/" + REPO + "/manifests/latest", dict(head, **{"Accept": accept}))
+            reg, man = cand, m
+            log("镜像仓库可用: " + cand)
+            break
+        except Exception as ex:
+            reg_err = ex
+            log("镜像仓库不可用 %s: %s" % (cand, ex))
+    if man is None:
+        raise RuntimeError("镜像仓库都连不上（%s）：%s" % (" / ".join(REGISTRIES), reg_err))
+    base_url = reg + "/v2/" + REPO
     if "manifests" in man:
         pick = None
         for m in man["manifests"]:
@@ -201,7 +223,7 @@ def pull_base_image():
                 f.write(blob)
             continue
         n = i - 1
-        pull_blob(d["digest"], int(d["size"]), WORK + "/layers/l%02d/layer.tar" % n)
+        pull_blob(d["digest"], int(d["size"]), WORK + "/layers/l%02d/layer.tar" % n, reg)
         pct = 5 + int(88.0 * (n + 1) / len(layers))
         set_state(pct=pct, msg="已下载 %d/%d 层" % (n + 1, len(layers)))
     set_state(pct=94, msg="组装镜像文件")

@@ -31,8 +31,21 @@
   box-shadow: 0 10px 30px rgba(0, 0, 0, .45);
 }
 
+.wxh-card-head { display: flex; align-items: center; gap: 4px; }
+/* v5.10.3：标题左侧的 ⠿ 把手——按住拖动整叠卡片改位置（位置记 localStorage） */
+.wxh-grip {
+  pointer-events: auto;
+  cursor: move;
+  opacity: .45;
+  padding: 0 2px;
+  line-height: 1;
+  user-select: none;
+  -webkit-user-select: none;
+  touch-action: none;
+}
+.wxh-grip:hover { opacity: .95; }
 .wxh-card-title { pointer-events: auto; cursor: grab; }
-.wxh-card-title { font-weight: 600; margin-bottom: 2px; }
+.wxh-card-title { font-weight: 600; margin-bottom: 2px; flex: 1; min-width: 0; }
 .wxh-card-stage { opacity: .95; margin-bottom: 6px; word-break: break-all; }
 .wxh-card-sub {
   opacity: .7;
@@ -239,6 +252,10 @@
   font-size: 12px;
   margin-top: 3px;
 }
+/* v5.10.3：操作日志行（成功/失败） */
+.wxh-op-msg { opacity: .85; white-space: normal; word-break: break-all; }
+.wxh-item.wxh-op-fail { border-color: rgba(255, 107, 107, .45); }
+.wxh-item.wxh-op-fail .wxh-badge-out { background: rgba(255, 107, 107, .22); color: #ff9d9d; }
 .wxh-item-acts {
   display: flex;
   gap: 8px;

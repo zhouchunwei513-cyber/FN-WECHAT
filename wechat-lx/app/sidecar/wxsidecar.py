@@ -49,6 +49,78 @@ def log(msg):
         pass
 
 
+# ---- v5.10.3（2026-12-18 用户）：操作日志 —— 所有在微信上做的操作都落一条，带成功/失败判定 ----
+#   记录落在 <DATA>/oplog.jsonl（一行一条 JSON），GET /api/oplog 读回给助手面板「操作日志」页。
+OPSF = os.path.join(DATA, 'oplog.jsonl')
+OPSLOCK = threading.Lock()
+OPS_MAX = 2000
+OP_LABEL = {
+    ('POST', '/api/send'): '发送文件到微信',
+    ('POST', '/api/upload'): '存文件到 NAS 中转',
+    ('POST', '/api/clip/text'): '粘贴文字到微信',
+    ('POST', '/api/clip/image'): '粘贴图片到微信',
+    ('GET', '/api/clip/pull'): '读取微信剪贴板',
+    ('GET', '/api/clip/file'): '取微信剪贴板文件',
+    ('GET', '/api/msgfile'): '读取微信消息里的文件',
+    ('GET', '/api/handoff/file'): '下载微信收到的文件',
+    ('POST', '/api/bubble/drag'): '拖出微信气泡文件',
+    ('POST', '/api/relay/config'): '设置 NAS 中转目录',
+    ('POST', '/api/relay/clean'): '清理 NAS 中转目录',
+    ('GET', '/api/relay/file'): '下载 NAS 中转文件',
+    ('GET', '/api/dlq/file'): '下载队列文件',
+    ('POST', '/api/dlq/done'): '处理下载队列',
+    ('POST', '/api/pick/cancel'): '取消微信选文件',
+}
+
+
+def oplog(op, ok, arg='', msg='', ms=None):
+    rec = {'ts': int(time.time()), 'time': time.strftime('%Y-%m-%d %H:%M:%S'),
+           'op': str(op or '')[:40], 'ok': bool(ok),
+           'arg': str(arg or '')[:160], 'msg': str(msg or '')[:300]}
+    if ms is not None:
+        rec['ms'] = int(ms)
+    line = json.dumps(rec, ensure_ascii=False)
+    with OPSLOCK:
+        try:
+            os.makedirs(DATA, exist_ok=True)
+            with open(OPSF, 'a', encoding='utf-8') as f:
+                f.write(line + chr(10))
+            if os.path.getsize(OPSF) > 400 * 1024:
+                with open(OPSF, 'r', encoding='utf-8', errors='replace') as f:
+                    ls = f.readlines()[-OPS_MAX:]
+                with open(OPSF, 'w', encoding='utf-8') as f:
+                    f.writelines(ls)
+        except Exception:
+            pass
+
+
+def oplog_read(limit=200, only_fail=False):
+    items = []
+    try:
+        with open(OPSF, 'r', encoding='utf-8', errors='replace') as f:
+            for ln in f.readlines()[-4000:]:
+                ln = ln.strip()
+                if not ln:
+                    continue
+                try:
+                    it = json.loads(ln)
+                except Exception:
+                    continue
+                if only_fail and it.get('ok'):
+                    continue
+                items.append(it)
+    except Exception:
+        pass
+    try:
+        limit = int(limit)
+    except Exception:
+        limit = 200
+    if limit > 0:
+        items = items[-limit:]
+    items.reverse()          # 新的在前
+    return items
+
+
 def set_job(stage=None, pct=None, msg=None, ok=None, name=None, step=None):
     with JLOCK:
         if stage is not None:
@@ -187,6 +259,7 @@ def hoff_scan():
             HOFF['queue'].append({'id': str(HOFF['seq']), 'name': nm, 'size': size, 'ts': int(mt), 'path': fp, 'src': HOFF_MODE})
             HOFF['queue'] = HOFF['queue'][-200:]
         added.append(nm)
+        oplog('收到微信文件', True, nm, '已排入交接队列（%d B）' % size)
         queued.append((host_to_ctr(fp), nm, size))
     if added:
         log('handoff: queued ' + ', '.join(added[:8]))
@@ -331,6 +404,32 @@ def dialog_ids():
         if ('选择文件' in t) or t.startswith('打开') or ('Select' in t):
             out.append((w.get('id'), t))
     return out
+
+
+def wx_popup_ids():
+    """v5.10.1：微信自己的提示弹框是独立模态窗口（pelorus: app_id=wechat、modal=True、title='wechat'）。
+    实测把 >1G 的文件选进「选择文件」回车，微信弹「无法发送超过1G的文件」整屏盖住主窗：主窗控件全标
+    [covered]、无障碍树里读不到弹框内容（截屏才看得到「我知道了」），只能靠 xdotool Escape 关。"""
+    out = []
+    for w in pelorus_windows():
+        aid = (w.get('app_id') or '').lower()
+        if aid == 'wechat' and w.get('modal') and (w.get('title') or '') != '微信':
+            out.append(w.get('id'))
+    return out
+
+
+def dismiss_wx_popup():
+    """关掉微信的模态提示框（「无法发送超过1G的文件」等）。关掉了返回 True，没有弹框返回 False。"""
+    if not wx_popup_ids():
+        return False
+    for _ in range(2):
+        sh('xdotool search --name "^wechat$" windowactivate --sync key --clearmodifiers Escape', timeout=30)
+        time.sleep(0.6)
+        if not wx_popup_ids():
+            log('wx popup dismissed')
+            return True
+    log('wx popup still up: ' + str(wx_popup_ids()))
+    return not wx_popup_ids()
 
 
 # ---------------- v5.4.7：远端「另存为…」接管 ----------------
@@ -1412,6 +1511,7 @@ def save_handle(wid, title):
     log('save: field=' + repr(fld) + ' btn=' + repr(btn))
     if not fld:
         log('save: no filename field -> abort (no blind keys)')
+        oplog('另存为（微信文件）', False, '', '没找到另存为对话框的文件名输入框')
         return
     name = save_suggest_name(fld[1]) or ('wxfile-' + time.strftime('%Y%m%d-%H%M%S'))
     ext = os.path.splitext(name)[1] or ''
@@ -1484,6 +1584,7 @@ def save_handle(wid, title):
                 save_tool('key', {'keys': 'Return'}, timeout=30)
     if not got:
         log('save: nothing landed in outbox (cancelled or blocked)')
+        oplog('另存为（微信文件）', False, name or '', '没拿到落盘文件（取消或被挡）')
         return
     if name and got != name:
         try:
@@ -1508,6 +1609,7 @@ def save_handle(wid, title):
         if not SAVE.get('drag'):
             SAVE['pending'].append(item)
     log('save: exported ' + got + ' -> ' + host + (' (drag)' if SAVE.get('drag') else ''))
+    oplog('另存为（微信文件）', True, got, '已导出：' + host)
 
 
 def save_watch():
@@ -1794,9 +1896,100 @@ def send_fill_ref(dlg, path):
     return True
 
 
+# ===== v5.10.2：微信自己的「正在上传 NN%」跟踪 =====
+# 只挂不发（AUTO_SEND=0）时，文件挂进输入框后由用户在微信里按回车/点「发送」；
+# 之后微信会在消息列表里显示「文件 进度: NN% <name> <大小> 上传中」，传完变成普通气泡。
+# 这个线程把那条进度读出来写进 JOB，助手卡片就能一路跟到「已发送」。
+WX_UP_WAIT = float(os.environ.get('WX_UPLOAD_WAIT_SEC', '300'))    # 挂上后等用户按回车的最长期
+WX_UP_MAX = float(os.environ.get('WX_UPLOAD_MAX_SEC', '3600'))     # 单次上传最长期
+WX_UP_GRACE = float(os.environ.get('WX_UPLOAD_IDLE_SEC', '45'))    # 进度消失后等消息落地的宽限
+UPLOAD_WATCH = {'gen': 0}
+
+
+def wx_upload_pct(txt, name):
+    """读微信自报的上传进度：0..100；没在上传返回 None"""
+    if not txt or name not in txt:
+        return None
+    for line in txt.splitlines():
+        if name in line and '上传中' in line:
+            m = re.search(r'进度\s*[:：]?\s*(\d{1,3})\s*%', line)
+            return min(100, int(m.group(1))) if m else 0
+    return None
+
+
+def wx_file_landed(txt, name):
+    """消息列表里出现了 <name> 的普通气泡（不再是「上传中」那行）"""
+    for line in (txt or '').splitlines():
+        if name in line and '文件' in line and '上传中' not in line and '文件传输助手' not in line:
+            return True
+    return False
+
+
+def watch_wx_upload(name, gen):
+    """盯微信自己那条「正在上传 NN%」，直到消息落地 / 被取消 / 超时"""
+    t0 = time.time()
+    seen = False
+    pct = -1
+    gone_at = 0.0
+    while UPLOAD_WATCH['gen'] == gen:
+        time.sleep(1.2)
+        if UPLOAD_WATCH['gen'] != gen:
+            return
+        jb = job_dict()
+        if jb.get('name') != name or jb.get('stage') in ('send', 'fail', 'upload-fail'):
+            return      # 换了一次新的发送 / 这条已经被判失败
+        if time.time() - t0 > (WX_UP_MAX if seen else WX_UP_WAIT):
+            if seen:
+                set_job(stage='done', pct=100, ok=True, step='wx upload unconfirmed',
+                        msg='已交给微信上传，但没看到完成提示，请到微信里看一眼')
+                oplog('微信上传文件', True, name, '等确认超时：没看到微信的完成提示')
+            return      # 没等到回车 → 保持「已放入输入框」原样
+        try:
+            txt = chat_text()
+        except Exception:
+            continue
+        p = wx_upload_pct(txt, name)
+        if p is not None:
+            seen = True
+            gone_at = 0.0
+            if p != pct:
+                pct = p
+                set_job(stage='upload', pct=p, ok=None, step='wx upload ' + str(p),
+                        msg='微信正在上传 %d%%' % p)
+            continue
+        if not seen:
+            continue
+        if wx_file_landed(txt, name):
+            set_job(stage='done', pct=100, ok=True, step='wx upload done',
+                    msg='已发送：' + name + '（微信上传完成）')
+            log('wx upload done ' + name)
+            oplog('微信上传文件', True, name, '已发送（微信上传完成）')
+            return
+        if not gone_at:
+            gone_at = time.time()
+        if time.time() - gone_at > WX_UP_GRACE:
+            set_job(stage='done', pct=100, ok=True, step='wx upload unconfirmed',
+                    msg='已交给微信上传，但没看到完成提示，请到微信里看一眼')
+            log('wx upload unconfirmed ' + name)
+            oplog('微信上传文件', True, name, '进度条消失但没看到落地消息（超时宽限）')
+            return
+
+
 def _send_file(name):
     path = '/config/Desktop/' + name
+    UPLOAD_WATCH['gen'] += 1
     set_job(stage='send', pct=8, msg='正在定位微信窗口', ok=None, name=name, step='start ' + name)
+    # v5.10.1：微信硬上限 —— >1G 的文件选进对话框回车后弹「无法发送超过1G的文件」，消息根本不发出去
+    # 注意：path 是容器里的 /config/Desktop/...（给对话框敲的），宿主机上要按 DESKTOP 取大小
+    try:
+        fsz = os.path.getsize(os.path.join(DESKTOP, name))
+    except OSError:
+        fsz = 0
+    if fsz > WECHAT_MAX_FILE:
+        set_job(stage='fail', pct=0, ok=False, name=name, step='too big ' + str(fsz),
+                msg='微信无法发送超过 1G 的文件（当前 %.2f GB），请压缩或分卷后再发' % (fsz / 1073741824.0))
+        return False
+    dismiss_wx_popup()
     w = wx_win()
     if not w:
         set_job(stage='fail', pct=0, msg='没找到微信窗口，请先登录微信', ok=False)
@@ -1834,13 +2027,26 @@ def _send_file(name):
                 time.sleep(1.3)
         if not dialog_ids():
             # 对话框关了：用「发送」按钮是否可用判断是否真的挂上了（待发附件不会出现在无障碍文本里）
+            # v5.10.1：刚挂上时「发送」按钮可能晚 1~2 秒才可用（65MB PDF 实测），改成轮询 2.4s；
+            # 若微信弹了模态提示框（>1G 等）就立刻收掉并报真实原因。
             after = chat_text()
-            if send_btn_state(after) is True:
+            st = send_btn_state(after)
+            for _ in range(6):
+                if st is True or st is None or wx_popup_ids():
+                    break
+                time.sleep(0.4)
+                after = chat_text()
+                st = send_btn_state(after)
+            if st is True:
                 attached = True
                 set_job(pct=70, msg='文件已挂到输入框', step='attached (' + str(used) + ')')
                 break
-            if send_btn_state(after) is None:
+            if st is None:
                 set_job(stage='fail', pct=0, msg='微信没有打开的会话，请先点开一个聊天', ok=False, step='no chat after attach')
+                return False
+            if wx_popup_ids():
+                dismiss_wx_popup()
+                set_job(stage='fail', pct=0, msg='微信弹框提示无法发送（多半是文件超过 1G）', ok=False, step='wx popup after ' + str(used))
                 return False
             log('attach try ' + str(i) + ': dialog closed but send button still disabled (' + str(used) + ')')
             set_job(pct=50, msg='文件没挂上，正在重试', step='retry after ' + str(used))
@@ -1853,6 +2059,7 @@ def _send_file(name):
         time.sleep(0.6)
         dlg, how = open_send_dialog(wid, x, y, ww, hh)
         if dlg is None:
+            dismiss_wx_popup()
             time.sleep(1.0)
             dlg, how = open_send_dialog(wid, x, y, ww, hh)
         if dlg is None:
@@ -1860,6 +2067,7 @@ def _send_file(name):
     if not attached:
         # 失败也必须把「文件未找到」这类模态框关掉，否则它会压住整个页面（用户表现为「点不动」）
         dismiss_dialogs()
+        dismiss_wx_popup()
         set_job(stage='fail', pct=0, msg='没能把文件挂进输入框（路径可能无效）', ok=False, step='dialog still open')
         return False
     # 焦点回到聊天输入区，等用户自己按回车发送
@@ -1879,6 +2087,11 @@ def _send_file(name):
     after = chat_text()
     staged = send_btn_state(after) is True
     set_job(stage='done', pct=100, msg='已放入输入框，按回车发送', ok=True, step='staged' + ('' if staged else ' (unverified)'))
+    # v5.10.2：挂进输入框不是终点 —— 起个线程盯微信自己那条「正在上传 NN%」，直到消息落地
+    try:
+        threading.Thread(target=watch_wx_upload, args=(name, UPLOAD_WATCH['gen']), daemon=True).start()
+    except Exception as e:
+        log('watch start fail ' + str(e))
     return True
 
 
@@ -1926,6 +2139,8 @@ CLIP_MAX_MB = int(os.environ.get('WX_CLIP_MAX_MB', '64'))
 UPLOAD_MEM_MAX = int(os.environ.get('WX_UPLOAD_MEM_MAX', str(8 * 1024 * 1024)))
 # v5.8（小欧 / D9 / FR-D4）：≥该 MB 数的上传「强制走中转」——先落中转目录（经中转），再复制到 Desktop 作发送源；策略可经环境变量配置
 RELAY_BIG_MB = int(os.environ.get('WX_RELAY_BIG_MB', '20'))
+# v5.10.1：微信硬上限：单文件 >1G 选进对话框回车后弹「无法发送超过1G的文件」，消息不发出去
+WECHAT_MAX_FILE = int(os.environ.get('WX_WECHAT_MAX_FILE', str(1024 * 1024 * 1024)))
 TRANSFER_MAX = int(os.environ.get('WX_TRANSFER_MAX', '200'))
 TRANSFER_SEQ = 0
 CLIP_LOCK = threading.Lock()
@@ -2613,11 +2828,41 @@ class H(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         return
 
+    def _oplog_note(self, code, obj):
+        """v5.10.3：把一次 HTTP 操作记进 oplog（只记 OP_LABEL 里列出的真操作，轮询接口不记）。"""
+        lab = OP_LABEL.get((self.command, self.path.split("?")[0]))
+        if not lab:
+            return
+        ok = code < 400
+        arg = ''
+        msg = ''
+        if isinstance(obj, dict):
+            ok = bool(obj.get('ok')) and ok
+            jb = obj.get('job')
+            if isinstance(jb, dict):
+                msg = str(jb.get('msg') or '')
+                arg = str(jb.get('name') or '')
+            arg = arg or str(obj.get('name') or obj.get('dir') or obj.get('text') or obj.get('path') or '')
+            if not msg:
+                msg = str(obj.get('reason') or obj.get('error') or obj.get('msg') or '')
+        q = self.path.split("?", 1)[1] if "?" in self.path else ""
+        if not arg and q:
+            arg = qs_get(q, 'name') or ''
+        try:
+            ms = int((time.time() - getattr(self, '_t0', time.time())) * 1000)
+        except Exception:
+            ms = None
+        oplog(lab, ok, arg, msg, ms)
+
     def _send(self, code, obj, ctype="application/json; charset=utf-8", extra=None):
         if isinstance(obj, bytes):
             body = obj
         else:
             body = json.dumps(obj, ensure_ascii=False).encode('utf-8')
+        try:
+            self._oplog_note(code, obj)
+        except Exception:
+            pass
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
@@ -2652,6 +2897,7 @@ class H(BaseHTTPRequestHandler):
         self._send(200, {"ok": True})
 
     def do_GET(self):
+        self._t0 = time.time()
         p = self.path.split("?")[0]
         q = self.path.split("?", 1)[1] if "?" in self.path else ""
         if p != "/health" and not self._token_ok():
@@ -2660,6 +2906,14 @@ class H(BaseHTTPRequestHandler):
         try:
             if p == "/health":
                 self._send(200, {"ok": True, "port": PORT, "tls": TLS_PORT, "data": DATA, "api": API, "container": CONTAINER, "up": int(time.time() - START)})
+            elif p == "/api/oplog":
+                # v5.10.3：操作日志（新的在前）；?limit=200&only_fail=1
+                try:
+                    lim = int(qs_get(q, "limit") or 200)
+                except Exception:
+                    lim = 200
+                only = str(qs_get(q, "only_fail") or "") in ("1", "true", "yes")
+                self._send(200, {"ok": True, "items": oplog_read(lim, only)})
             elif p == "/api/popup/status":
                 self._send(200, {'ok': True, 'stats': SWEEP_STATS, 'seen': list(SWEEP_SEEN.keys()), 'probe': sweep_once()})
             elif p == "/api/bubbles":
@@ -2993,6 +3247,7 @@ class H(BaseHTTPRequestHandler):
                              "viaRelay": False, "thresholdMB": RELAY_BIG_MB})
 
     def do_POST(self):
+        self._t0 = time.time()
         p = self.path.split("?")[0]
         q = self.path.split("?", 1)[1] if "?" in self.path else ""
         ln = int(self.headers.get("Content-Length") or 0)

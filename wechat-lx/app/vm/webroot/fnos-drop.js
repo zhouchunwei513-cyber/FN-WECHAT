@@ -92,12 +92,56 @@
     progStack = el('div', '', '');
     progStack.id = 'wxh-prog-stack';
     document.body.appendChild(progStack);
+    progLoadPos();
   }
+
+  /* ---- v5.10.3：进度卡片可拖动（抓住标题左侧 ⠿ 拖动，位置记进 localStorage） ---- */
+  var PROG_POS_KEY = 'wxh-prog-pos';
+  function progClampPos(x, y) {
+    var r = progStack ? progStack.getBoundingClientRect() : { width: 300, height: 100 };
+    var w = Math.max(120, Math.round(r.width || 300));
+    var h = Math.max(40, Math.round(r.height || 100));
+    var maxX = Math.max(0, window.innerWidth - w);
+    var maxY = Math.max(0, window.innerHeight - h);
+    return { x: Math.min(Math.max(0, Math.round(x)), maxX), y: Math.min(Math.max(0, Math.round(y)), maxY) };
+  }
+  function progApplyPos(p) {
+    if (!progStack || !p) return;
+    progStack.style.left = p.x + 'px';
+    progStack.style.top = p.y + 'px';
+    progStack.style.right = 'auto';
+    progStack.style.bottom = 'auto';
+  }
+  function progLoadPos() {
+    if (!progStack) return;
+    try {
+      var raw = localStorage.getItem(PROG_POS_KEY);
+      if (!raw) return;
+      var o = JSON.parse(raw);
+      if (o && typeof o.x === 'number' && typeof o.y === 'number') progApplyPos(progClampPos(o.x, o.y));
+    } catch (_) {}
+  }
+  function progSavePos() {
+    if (!progStack) return;
+    try {
+      var r = progStack.getBoundingClientRect();
+      localStorage.setItem(PROG_POS_KEY, JSON.stringify({ x: Math.round(r.left), y: Math.round(r.top) }));
+    } catch (_) {}
+  }
+  window.addEventListener('resize', function () {
+    if (!progStack || !progStack.style.left) return;
+    progApplyPos(progClampPos(parseFloat(progStack.style.left) || 0, parseFloat(progStack.style.top) || 0));
+  });
 
   function buildCard(id) {
     var wrap = el('div', '', '');
     wrap.className = 'wxh-card';
     wrap.setAttribute('data-id', id);
+    var head = el('div', '', '');
+    head.className = 'wxh-card-head';
+    var grip = el('span', '', '⠿');
+    grip.className = 'wxh-grip';
+    grip.title = '按住拖动，调整卡片位置';
     var title = el('div', '', '');
     title.className = 'wxh-card-title';
     var stage = el('div', '', '');
@@ -114,7 +158,9 @@
     var retry = el('button', '', '重试');
     retry.className = 'wxh-btn';
     row.appendChild(retry);
-    wrap.appendChild(title);
+    head.appendChild(grip);
+    head.appendChild(title);
+    wrap.appendChild(head);
     wrap.appendChild(stage);
     wrap.appendChild(track);
     wrap.appendChild(sub);
@@ -144,6 +190,33 @@
       try { Promise.resolve(wxApi().startDrag(info.path)).catch(function () {}); } catch (_) {}
     });
     wrap.addEventListener('dragend', function () { dragVisOff(wrap); });
+    /* v5.10.3：抓 ⠿ 拖动整叠卡片（位置记忆）；标题文字仍是标题文字，drag-out 不受影响 */
+    grip.addEventListener('pointerdown', function (e) {
+      if (e.button != null && e.button !== 0) return;
+      progEnsure();
+      var r = progStack.getBoundingClientRect();
+      var sx = e.clientX, sy = e.clientY, ox = r.left, oy = r.top, pid = e.pointerId, moved = false;
+      try { grip.setPointerCapture(pid); } catch (_) {}
+      function mv(ev) {
+        var dx = ev.clientX - sx, dy = ev.clientY - sy;
+        if (!moved && (Math.abs(dx) + Math.abs(dy)) < 4) return;
+        moved = true;
+        progApplyPos(progClampPos(ox + dx, oy + dy));
+        ev.preventDefault();
+      }
+      function up() {
+        grip.removeEventListener('pointermove', mv);
+        grip.removeEventListener('pointerup', up);
+        grip.removeEventListener('pointercancel', up);
+        try { grip.releasePointerCapture(pid); } catch (_) {}
+        if (moved) progSavePos();
+      }
+      grip.addEventListener('pointermove', mv);
+      grip.addEventListener('pointerup', up);
+      grip.addEventListener('pointercancel', up);
+      e.preventDefault();
+      e.stopPropagation();
+    });
     return c;
   }
 
@@ -298,6 +371,38 @@
 
   /** wechat:xfers 事件 → __wxProg 卡片（P0-1：paste/upload/send/saveAs 全映射）
       v5.7（小欧）：补 T186 点名的 download / clipIn / synced / open 分支（FR-F5：状态变化 UI 可见） */
+  // v5.10.2：文件挂进输入框不算完 —— 用户按回车后微信自己会上传，轮询侧车 /api/send/job 的
+  // stage=upload（「微信正在上传 NN%」），直到 done/fail 才收卡片。
+  var upTimer = null;
+  function watchWxUpload(name, cid, retry) {
+    clearInterval(upTimer);
+    var t0 = Date.now();
+    progShow({ id: cid, title: '发送到微信', stage: '已放入输入框，按回车发送 ✓', pct: 100,
+      msg: (name || '') + ' · 微信里按回车或点「发送」', retry: retry, ttl: 600000 });
+    upTimer = setInterval(function () {
+      if (Date.now() - t0 > 30 * 60 * 1000) { clearInterval(upTimer); upTimer = null; return; }
+      apiGet('/api/send/job', 4000).then(function (j) {
+        var job = (j && j.job) || {};
+        if (job.name && name && job.name !== name) return;
+        var step = String(job.step || '');
+        if (job.stage === 'upload') {
+          progShow({ id: cid, title: '发送到微信', stage: job.msg || ('微信正在上传 ' + (job.pct || 0) + '%'),
+            pct: 60 + (job.pct || 0) * 0.4, msg: name, retry: retry, ttl: 600000 });
+          return;
+        }
+        if (job.stage === 'done' && job.ok && step.indexOf('wx upload') === 0) {
+          progDone({ id: cid, title: '发送到微信', stage: job.msg || ('已发送：' + name), msg: name, ttl: 3500 });
+          clearInterval(upTimer); upTimer = null;
+          return;
+        }
+        if (job.stage === 'fail') {
+          progFail({ id: cid, title: '发送到微信', stage: '发送失败', msg: job.msg || '', retry: retry, ttl: 15000 });
+          clearInterval(upTimer); upTimer = null;
+        }
+      }).catch(function () {});
+    }, 1000);
+  }
+
   function xferEvent(d) {
     if (!d || typeof d !== 'object') return;
     var kind = String(d.kind || '').toLowerCase();
@@ -362,8 +467,8 @@
         progFail({ id: 'xf-up', title: '发送到微信', stage: '发送失败', msg: hintLine(d), retry: bridgeRetry, ttl: 15000 });
         return;
       }
-      progDone({ id: 'xf-up', title: '发送到微信', stage: '已放入输入框，按回车发送 ✓',
-        msg: name + ' · 微信里按回车或点「发送」', ttl: 9000 });
+      // v5.10.2：挂上输入框后继续跟微信自己的「正在上传 NN%」
+      watchWxUpload(name, 'xf-up', bridgeRetry);
       return;
     }
     if (kind === 'saveas') {
@@ -502,15 +607,22 @@
           return;
         }
         missed = 0;
-        if (job.stage === 'done' && job.ok) {
-          var staged = String(job.step || '').indexOf('staged') === 0;
-          progDone({
-            id: 'drop', title: '发送到微信',
-            stage: staged ? '已放入输入框，按回车发送 ✓' : (job.msg || '已发送 ✓'),
-            msg: (job.name || name) + (staged ? ' · 微信里按回车或点「发送」' : ''),
-            ttl: staged ? 9000 : 2600
-          });
-          clearInterval(timer); active = null;
+        var jstep = String(job.step || '');
+        if (job.stage === 'upload') {
+          // v5.10.2：微信自己在上传 —— 进度跟它走
+          progShow({ id: 'drop', title: '发送到微信', stage: job.msg || ('微信正在上传 ' + (job.pct || 0) + '%'),
+            pct: 60 + (job.pct || 0) * 0.4, msg: job.name || name, retry: retryActive, ttl: 600000 });
+        } else if (job.stage === 'done' && job.ok) {
+          var staged = jstep.indexOf('staged') === 0;
+          if (staged) {
+            // v5.10.2：挂进输入框不是终点 —— 继续轮询，等用户回车后跟「正在上传 NN%」
+            progShow({ id: 'drop', title: '发送到微信', stage: '已放入输入框，按回车发送 ✓', pct: 100,
+              msg: (job.name || name) + ' · 微信里按回车或点「发送」', retry: retryActive, ttl: 600000 });
+          } else {
+            progDone({ id: 'drop', title: '发送到微信', stage: job.msg || '已发送 ✓',
+              msg: job.name || name, ttl: jstep.indexOf('wx upload') === 0 ? 3500 : 2600 });
+            clearInterval(timer); active = null;
+          }
         } else if (job.stage === 'fail') {
           progFail({ id: 'drop', title: '发送到微信', stage: '发送失败', msg: job.msg || '未知原因', retry: retryActive });
           clearInterval(timer); if (active) active.failed = true;
@@ -523,7 +635,7 @@
         if (missed >= 5 && active && !active.selfUploaded) { doSelfUpload(active); }
       });
     }, 500);
-    setTimeout(function () { clearInterval(timer); }, 120000);
+    setTimeout(function () { clearInterval(timer); }, 1800000);   // v5.10.2：挂上后要跟完微信自己上传（≤30 分钟）
   }
 
   function doSelfUpload(st) {
@@ -549,10 +661,12 @@
           if (r && r.ok) {
             var job = r.job || {};
             var staged = String(job.step || '').indexOf('staged') === 0 || job.stage !== 'done';
-            progDone({ id: 'drop', title: '发送到微信',
-              stage: staged ? '已放入输入框，按回车发送 ✓' : ((r.job && r.job.msg) || '已发送 ✓'),
-              msg: st.file.name + (staged ? ' · 微信里按回车或点「发送」' : ''),
-              ttl: staged ? 9000 : 2600 });
+            if (staged) {
+              watchWxUpload(st.file.name, 'drop', retryActive);   // v5.10.2：继续跟微信自己的上传进度
+            } else {
+              progDone({ id: 'drop', title: '发送到微信',
+                stage: (job.msg || '已发送 ✓'), msg: st.file.name, ttl: 2600 });
+            }
             active = null;
           } else {
             progFail({ id: 'drop', title: '发送到微信', stage: '发送失败', msg: (r && r.reason) || '', retry: retryActive });
@@ -665,10 +779,12 @@
     }).then(function (r) {
       if (r && r.ok && r.job && r.job.stage === 'done') {
         var staged = String(r.job.step || '').indexOf('staged') === 0;
-        progDone({ id: 'pickq', title: '发送到微信',
-          stage: staged ? '已放入输入框，按回车发送 ✓' : (r.job.msg || '已发送 ✓'),
-          msg: name + (staged ? ' · 微信里按回车或点「发送」' : ''),
-          ttl: staged ? 9000 : 2600 });
+        if (staged) {
+          watchWxUpload(name, 'pickq', retry);   // v5.10.2：继续跟微信自己的上传进度
+        } else {
+          progDone({ id: 'pickq', title: '发送到微信',
+            stage: (r.job.msg || '已发送 ✓'), msg: name, ttl: 2600 });
+        }
       } else {
         progFail({ id: 'pickq', title: '发送到微信', stage: '发送失败',
           msg: (r && (r.reason || (r.job && r.job.msg))) || '未知原因', retry: retry });
@@ -840,6 +956,7 @@
   // ==================== 2. 微信助手面板（网页内） ====================
   var hBtn = null, hPanel = null, hOpen = false, hTab = 'history', hTimer = null;
   var histBox = null, histEmpty = null, cfgIn = null, cfgStatus = null, cfgHost = null;
+  var opBox = null, opEmpty = null;
   var locBox = null, locEmpty = null, locDir = '';
   var cfgLocalIn = null, cfgLocalStatus = null;
   var TABS = {};
@@ -985,6 +1102,7 @@
     }
     mkTab('history', '传输历史');
     mkTab('settings', '中转设置');
+    mkTab('oplog', '操作日志');
     hPanel.appendChild(tabs);
 
     var body = el('div', '', '');
@@ -1270,6 +1388,28 @@
     setWrap.appendChild(sHint);
     body.appendChild(setWrap);
 
+    // ---- v5.10.3：操作日志页（侧车 /api/oplog）—— 所有经手的微信操作 + 成功/失败判定 ----
+    var opWrap = el('div', '', '');
+    opWrap.id = 'wxh-tab-oplog';
+    opWrap.style.display = 'none';
+    var opLabel = el('div', '', '所有在微信上做的操作（发送 / 收到的文件 / 粘贴 / 另存为 / 拖出…），带成功 / 失败判定');
+    opLabel.className = 'wxh-label';
+    opBox = el('div', '', '');
+    opBox.className = 'wxh-list';
+    opEmpty = el('div', '', '暂无操作记录');
+    opEmpty.className = 'wxh-empty';
+    var opRefresh = el('button', '', '⟳ 刷新日志');
+    opRefresh.className = 'wxh-btn';
+    opRefresh.addEventListener('click', function () { loadOplog(); toast('已刷新操作日志'); });
+    var opRow = el('div', '', '');
+    opRow.className = 'wxh-row';
+    opRow.appendChild(opRefresh);
+    opWrap.appendChild(opLabel);
+    opWrap.appendChild(opBox);
+    opWrap.appendChild(opEmpty);
+    opWrap.appendChild(opRow);
+    body.appendChild(opWrap);
+
     hPanel.appendChild(body);
     pBtn = el('div', '', '📋');
     pBtn.className = 'wxh-fab wxh-fab-paste';
@@ -1300,12 +1440,15 @@
     hTab = key;
     var h = document.getElementById('wxh-tab-history');
     var s = document.getElementById('wxh-tab-settings');
+    var o = document.getElementById('wxh-tab-oplog');
     if (h) h.style.display = (key === 'history') ? '' : 'none';
     if (s) s.style.display = (key === 'settings') ? '' : 'none';
+    if (o) o.style.display = (key === 'oplog') ? '' : 'none';
     Object.keys(TABS).forEach(function (k) {
       TABS[k].className = 'wxh-tab' + (k === key ? ' wxh-tab-on' : '');
     });
     if (key === 'history') { loadHistory(); loadLocal(); }
+    else if (key === 'oplog') { loadOplog(); }
     else { loadCfg(); loadNasUsage(); loadLocalUsage(); }
     refreshStatus();
   }
@@ -1316,11 +1459,14 @@
     hPanel.className = 'wxh-panel' + (hOpen ? ' wxh-open' : '');
     clearInterval(hTimer);
     if (hOpen) {
-      if (hTab === 'history') { loadHistory(); loadLocal(); } else { loadCfg(); loadNasUsage(); loadLocalUsage(); }
+      if (hTab === 'history') { loadHistory(); loadLocal(); }
+      else if (hTab === 'oplog') { loadOplog(); }
+      else { loadCfg(); loadNasUsage(); loadLocalUsage(); }
       refreshStatus();
       hTimer = setInterval(function () {
         if (!hOpen) return;
         if (hTab === 'history') { loadHistory(); loadLocal(); }
+        else if (hTab === 'oplog') { loadOplog(); }
         refreshStatus();   // v5.8（D10）：状态条也自动刷新
       }, 3000);
     }
@@ -1406,6 +1552,52 @@
       histBox.innerHTML = '';
       histEmpty.style.display = 'block';
       histEmpty.textContent = '传输服务未响应，稍后自动重试';
+    });
+  }
+
+  // ---- v5.10.3：操作日志（侧车 /api/oplog）—— 每条带成功/失败判定 ----
+  var OP_LIMIT = 200;
+  function loadOplog() {
+    if (!opBox) return;
+    apiGet('/api/oplog?limit=' + OP_LIMIT, 8000).then(function (r) {
+      renderOplog((r && r.items) || []);
+    }).catch(function () {
+      opBox.innerHTML = '';
+      if (opEmpty) { opEmpty.style.display = 'block'; opEmpty.textContent = '操作日志读取失败，稍后自动重试'; }
+    });
+  }
+
+  function renderOplog(items) {
+    if (!opBox) return;
+    opBox.innerHTML = '';
+    if (!items.length) {
+      if (opEmpty) { opEmpty.style.display = 'block'; opEmpty.textContent = '暂无操作记录'; }
+      return;
+    }
+    if (opEmpty) opEmpty.style.display = 'none';
+    items.slice(0, OP_LIMIT).forEach(function (it) {
+      var row = el('div', '', '');
+      row.className = 'wxh-item wxh-op' + (it.ok ? '' : ' wxh-op-fail');
+      var head = el('div', '', '');
+      head.className = 'wxh-item-head';
+      var badge = el('span', '', it.ok ? '成功' : '失败');
+      badge.className = 'wxh-badge ' + (it.ok ? 'wxh-badge-in' : 'wxh-badge-out');
+      var nm = el('span', '', String(it.op || ''));
+      nm.className = 'wxh-item-name';
+      nm.title = String(it.op || '');
+      head.appendChild(badge);
+      head.appendChild(nm);
+      row.appendChild(head);
+      var meta = el('div', '', String(it.time || '') + (it.arg ? ' · ' + it.arg : '') + (it.ms != null ? ' · ' + it.ms + ' ms' : ''));
+      meta.className = 'wxh-item-meta';
+      row.appendChild(meta);
+      if (it.msg) {
+        var m = el('div', '', String(it.msg));
+        m.className = 'wxh-item-meta wxh-op-msg';
+        m.title = String(it.msg);
+        row.appendChild(m);
+      }
+      opBox.appendChild(row);
     });
   }
 
@@ -1995,6 +2187,34 @@
   setTimeout(function () { __wxSyncInput('boot1'); }, 1200);
   setTimeout(function () { __wxSyncInput('boot2'); }, 5000);
   setTimeout(function () { __wxDiagSend('boot'); }, 2500);
+  // ── v5.5.1：分辨率对账。Selkies 的初始分辨率取的是 innerHeight(611)→610，
+  //    而客户端自己的标题栏把页面压到 577；流被纵向压缩 610→577，鼠标落点比肉眼高约 31px。
+  //    这里检测「流缓冲尺寸 ≠ 可视容器尺寸」就派发 resize，让 Selkies 的 handleResizeUI
+  //    按容器尺寸向服务端重新协商分辨率（1086x610 → 1086x576）。 ──
+  var __wxResTries = 0, __wxResLast = 0;
+  function __wxResSync(why) {
+    try {
+      var vc = document.querySelector('.video-container'), cv = document.getElementById('videoCanvas');
+      if (!vc || !cv || !cv.width || !cv.height) return false;
+      if (window.manual_resolution) return false;
+      var r = vc.getBoundingClientRect();
+      if (r.width < 80 || r.height < 80) return false;
+      var cw = r.width - (r.width % 2), ch = r.height - (r.height % 2);
+      if (Math.abs(cv.width - cw) <= 2 && Math.abs(cv.height - ch) <= 2) return false;
+      var now = Date.now();
+      if (now - __wxResLast < 4000 || __wxResTries >= 12) return false;
+      __wxResLast = now; __wxResTries++;
+      try { console.log('[wxh] resync resolution buf=' + cv.width + 'x' + cv.height + ' box=' + cw + 'x' + ch + ' #' + __wxResTries + ' (' + why + ')'); } catch (_) {}
+      __wxDiagSend('res-' + why);
+      window.dispatchEvent(new Event('resize'));
+      return true;
+    } catch (_) { return false; }
+  }
+  window.__wxResSync = __wxResSync;
+  var __resTimer = setInterval(function () { __wxResSync('tick'); }, 1500);
+  setTimeout(function () { clearInterval(__resTimer); }, 900000);
+  setTimeout(function () { __wxResSync('boot1'); }, 1500);
+  setTimeout(function () { __wxResSync('boot2'); }, 5000);
   /* ==================== v5.4.9：从远端微信「文件」气泡直接拖到本机 ==================== */
   function wxClientToRemote(cx, cy) {
     try {
