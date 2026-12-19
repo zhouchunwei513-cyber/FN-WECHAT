@@ -32,7 +32,7 @@ REGISTRIES = [
 ]
 TOKEN_URL = "https://ghcr.io/token?scope=repository:nickrunning/wechat-selkies:pull&service=ghcr.io"
 REPO = "nickrunning/wechat-selkies"
-UA = "wechat-lx-setup/5.10.6 (+https://github.com/zhouchunwei513-cyber/FN-WECHAT)"
+UA = "wechat-lx-setup/5.10.7 (+https://github.com/zhouchunwei513-cyber/FN-WECHAT)"
 CHUNK = 16 * 1024 * 1024
 LOCK = threading.Lock()
 STATE = {"phase": "idle", "pct": 0, "msg": "", "detail": ""}
@@ -414,10 +414,12 @@ input[type=file]{color:#96a0b5;font-size:13px}
 
 <div class="bar"><i id="p"></i></div>
 <div class="msg" id="msg">等待开始</div>
+<div class="msg" id="hint"></div>
 <pre id="lg"></pre>
 </div>
 <script>
-function post(u,b){fetch(u,{method:'POST',body:b||''}).then(function(r){return r.text()}).catch(function(e){})}
+var ERRM='',ERRT=0;
+function post(u,b){fetch(u,{method:'POST',body:b||''}).then(function(r){return r.json()}).then(function(j){if(j&&j.ok===false){ERRM=j.error||'操作失败';ERRT=Date.now();}}).catch(function(e){ERRM='请求失败：'+e;ERRT=Date.now();})}
 function up(){
   var f=document.getElementById('f2').files[0];
   if(!f){alert('先选择 .deb 文件');return;}
@@ -442,7 +444,16 @@ function tick(){
     cls(document.getElementById('d2'),!!s.deb_ok,ph==='deb');
     cls(document.getElementById('d3'),!!s.local_ok,ph==='build'||ph==='done');
     document.getElementById('b1').disabled=!!s.base_ok||ph==='base';
-    document.getElementById('b3').disabled=!(s.base_ok&&s.deb_ok)||ph==='build';
+    document.getElementById('b3').disabled=ph==='build'||ph==='done';
+    var h='';
+    if(ph==='done'){h='正在启动微信…';}
+    else if(ph==='error'){h='⚠ 有步骤失败了，看下面的日志，修好后重试';}
+    else if(!s.base_ok){h=(ph==='base')?'正在准备底座（第 1 步）…':'⚠ 第 1 步「准备底座」还没完成：点上面「开始准备」，等它做完才能做第 3 步';}
+    else if(!s.deb_ok){h=(ph==='deb')?'正在下载微信安装包（第 2 步）…':'第 2 步：点「在线下载官方安装包」或导入 .deb';}
+    else if(ph==='build'){h='正在安装微信（第 3 步）…';}
+    else if(!s.local_ok){h='前两步已完成 → 点「开始安装并启动微信」';}
+    if(ERRM&&Date.now()-ERRT<15000){h='⚠ '+ERRM;}
+    document.getElementById('hint').textContent=h;
     if(ph==='done'){setTimeout(function(){location.replace('https://'+location.hostname+':__HTTPS_PORT__/')},4000);}
   }).catch(function(){});
 }
@@ -523,15 +534,22 @@ class H(BaseHTTPRequestHandler):
         else:
             self._send(404, json.dumps({"ok": False, "error": "not found"}))
 
+    def _start(self, key, fn):
+        if any(v for k, v in BUSY.items() if k != key):
+            self._send(200, json.dumps({"ok": False, "error": "正在执行其它步骤，请等它完成后再点"}))
+            return
+        if not run_bg(key, fn):
+            self._send(200, json.dumps({"ok": False, "error": "这一步已经在跑了"}))
+            return
+        self._send(200, json.dumps({"ok": True}))
+
     def do_POST(self):
         p = self.path.split("?")[0]
         ln = int(self.headers.get("Content-Length") or 0)
         if p == "/api/base":
-            run_bg("base", pull_base_image)
-            self._send(200, json.dumps({"ok": True}))
+            self._start("base", pull_base_image)
         elif p == "/api/deb_download":
-            run_bg("deb", deb_download)
-            self._send(200, json.dumps({"ok": True}))
+            self._start("deb", deb_download)
         elif p == "/api/deb_import":
             self.save_deb(ln)
         elif p == "/api/build":
@@ -539,16 +557,15 @@ class H(BaseHTTPRequestHandler):
                 build_image()
                 launch("安装完成，正在启动微信…")
             if not image_exists(IMAGE_BASE):
-                self._send(200, json.dumps({"ok": False, "error": "底座镜像还没准备好"}))
+                self._send(200, json.dumps({"ok": False, "error": "第 1 步还没完成：底座镜像还没准备好"}))
                 return
             if deb_size() < 1000000:
-                self._send(200, json.dumps({"ok": False, "error": "还没有微信安装包"}))
+                self._send(200, json.dumps({"ok": False, "error": "第 2 步还没完成：还没有微信安装包"}))
                 return
-            run_bg("build", job)
-            self._send(200, json.dumps({"ok": True}))
+            self._start("build", job)
         elif p == "/api/skip":
             if not image_exists(IMAGE_BASE):
-                self._send(200, json.dumps({"ok": False, "error": "底座镜像还没准备好"}))
+                self._send(200, json.dumps({"ok": False, "error": "第 1 步还没完成：底座镜像还没准备好"}))
                 return
             self._send(200, json.dumps({"ok": True}))
             threading.Thread(target=lambda: launch("已跳过安装，正在启动微信…"), daemon=True).start()
