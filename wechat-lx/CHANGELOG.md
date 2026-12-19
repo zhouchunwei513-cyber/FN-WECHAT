@@ -1,3 +1,11 @@
+## v5.10.6（2026-12-19）
+
+- **修「第一步过了，接下来 HTTP Error 404: Not Found」**（v5.10.5 用户反馈截图：`镜像仓库可用: https://ghcr.chenby.cn` → `失败: HTTP Error 404`）：
+  - 根因：`setup.py` 的 `Accept` 头少了 `application/vnd.oci.image.manifest.v1+json`。`manifests/latest` 是 OCI index（已接受，所以能过），但按 digest 取 amd64 平台清单时 ghcr 只认 OCI manifest 类型 → 一律 404（三个仓库实测同样 404）。
+  - 修：`accept` 加上 `application/vnd.oci.image.manifest.v1+json`；平台清单请求加跨仓库 fallback（依次试 chenby → nju → ghcr.io，失败写日志）。
+  - 镜像仓库列表加南大镜像：`REGISTRIES = [ghcr.chenby.cn, ghcr.nju.edu.cn, ghcr.io]`（用户反馈「换南大的能下」）。
+  - 实测：三仓库从 index → 平台清单 → 层 blob Range 请求全部 200/206。
+
 ## v5.10.5（2026-12-18）
 
 - **修「首次安装卡在第一步：连接镜像仓库 403 Forbidden」**（论坛 tid=75617 用户反馈截图）：

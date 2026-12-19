@@ -27,11 +27,12 @@ DEB_URLS = [
 REGISTRY = "https://ghcr.chenby.cn"
 REGISTRIES = [
     "https://ghcr.chenby.cn",
+    "https://ghcr.nju.edu.cn",
     "https://ghcr.io",
 ]
 TOKEN_URL = "https://ghcr.io/token?scope=repository:nickrunning/wechat-selkies:pull&service=ghcr.io"
 REPO = "nickrunning/wechat-selkies"
-UA = "wechat-lx-setup/5.10.5 (+https://github.com/zhouchunwei513-cyber/FN-WECHAT)"
+UA = "wechat-lx-setup/5.10.6 (+https://github.com/zhouchunwei513-cyber/FN-WECHAT)"
 CHUNK = 16 * 1024 * 1024
 LOCK = threading.Lock()
 STATE = {"phase": "idle", "pct": 0, "msg": "", "detail": ""}
@@ -186,6 +187,7 @@ def pull_base_image():
     head = {"Authorization": "Bearer " + tok}
     accept = ",".join([
         "application/vnd.oci.image.index.v1+json",
+        "application/vnd.oci.image.manifest.v1+json",
         "application/vnd.docker.distribution.manifest.list.v2+json",
         "application/vnd.docker.distribution.manifest.v2+json",
     ])
@@ -201,7 +203,6 @@ def pull_base_image():
             log("镜像仓库不可用 %s: %s" % (cand, ex))
     if man is None:
         raise RuntimeError("镜像仓库都连不上（%s）：%s" % (" / ".join(REGISTRIES), reg_err))
-    base_url = reg + "/v2/" + REPO
     if "manifests" in man:
         pick = None
         for m in man["manifests"]:
@@ -211,7 +212,23 @@ def pull_base_image():
                 break
         if pick is None:
             raise RuntimeError("清单里没有 linux/amd64")
-        man = http_json(base_url + "/manifests/" + pick["digest"], dict(head, **{"Accept": accept}))
+        got, errs = None, []
+        for cand in [reg] + [r for r in REGISTRIES if r != reg]:
+            try:
+                got = http_json(cand + "/v2/" + REPO + "/manifests/" + pick["digest"],
+                                dict(head, **{"Accept": accept}))
+                if "layers" not in got:
+                    raise RuntimeError("平台清单里没有 layers")
+                log("平台清单可用: " + cand)
+                reg = cand
+                break
+            except Exception as ex:
+                errs.append("%s: %s" % (cand, ex))
+                log("平台清单 %s 失败: %s" % (cand, ex))
+        if got is None:
+            raise RuntimeError("拿不到 linux/amd64 平台清单（%s）" % "; ".join(errs))
+        man = got
+    base_url = reg + "/v2/" + REPO
     cfg = man["config"]
     layers = man["layers"]
     total = sum(int(x["size"]) for x in layers) + int(cfg["size"])
