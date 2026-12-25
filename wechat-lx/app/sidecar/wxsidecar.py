@@ -2885,9 +2885,39 @@ def clipwatch_loop():
 #   网卡（eth1），并把 255.255.255.255/32、224.0.0.0/4 路由指到 eth1，让同 WiFi 的手机能
 #   发现它；退出时断开网卡并把临时网络删掉。docker 命令跑在宿主机（侧车是宿主机 root 进程）。
 LANNET = os.environ.get('WX_LAN_NET', 'wx-lan')
+# v5.12.2（2026-12-25 用户）：1 小时一刀切不够（网络拥堵 / 聊天记录太大）→ 改成「空闲超时」：
+#   LANMODE_TTL 秒内没有流量才自动退出；容器 LAN 网卡还在收/发就自动续时（LANMN['last']）。
+#   单次最长 LANMODE_MAX 秒（默认 6 小时）到点强制退出，防忘关。
 LANMODE_TTL = int(os.environ.get('WX_LANMODE_TTL', '3600') or 3600)
-LANMN = {'since': 0.0}
+LANMODE_MAX = int(os.environ.get('WX_LANMODE_MAX', '21600') or 21600)
+LANMN = {'since': 0.0, 'last': 0.0, 'act': 0.0, 'net': None, 'iface': ''}
 LANMODE_LOCK = threading.Lock()
+
+
+def _ctr_lan_stats():
+    """容器 LAN 网卡的 (rx, tx) 字节数：读容器 netns 的 /proc/net/dev（跳过 lo / eth0）。读不到返回 None。"""
+    pid = _ctr_pid()
+    if not pid or pid == '0':
+        return None
+    rc, out, _ = _hr(['nsenter', '-t', pid, '-n', 'cat', '/proc/net/dev'])
+    if rc != 0 or not out:
+        return None
+    want = LANMN.get('iface') or ''
+    for ln in out.splitlines():
+        if ':' not in ln:
+            continue
+        nm, rest = ln.split(':', 1)
+        nm = nm.strip()
+        if nm in ('lo', 'eth0'):
+            continue
+        if want and nm != want:
+            continue
+        f = rest.split()
+        try:
+            return int(f[0]), int(f[8])
+        except Exception:
+            return None
+    return None
 
 
 def _hr(cmd, timeout=20):
@@ -2981,17 +3011,25 @@ def _ctr_nets():
 
 def lanmode_status():
     host = lan_host_net()
-    st = {'ok': True, 'on': False, 'net': LANNET, 'ip': '', 'iface': '', 'ttl': LANMODE_TTL, 'left': 0,
-          'lan': host, 'ctr': CONTAINER}
+    now = time.time()
+    st = {'ok': True, 'on': False, 'net': LANNET, 'ip': '', 'iface': '', 'ttl': LANMODE_TTL, 'max': LANMODE_MAX,
+          'left': 0, 'capLeft': 0, 'busy': False, 'lan': host, 'ctr': CONTAINER}
     nets = _ctr_nets()
     if LANNET in nets:
         st['on'] = True
         st['ip'] = (nets.get(LANNET) or {}).get('IPAddress') or ''
         st['iface'] = _ctr_iface_for(st['ip']) if st['ip'] else ''
-        if LANMN.get('since'):
-            st['left'] = max(0, int(LANMODE_TTL - (time.time() - LANMN['since'])))
-        else:
-            st['left'] = LANMODE_TTL
+        if not LANMN.get('since'):
+            # 侧车重启后内存里的 LANMN 丢了（容器还挂着 wx-lan 网卡）：补记 since/last/iface，否则 TTL 永远不生效
+            LANMN['since'] = now
+            LANMN['last'] = now
+            if not LANMN.get('iface'):
+                LANMN['iface'] = st['iface'] or ''
+        since = LANMN.get('since') or now
+        last = LANMN.get('last') or since
+        st['left'] = max(0, int(LANMODE_TTL - (now - last)))
+        st['capLeft'] = max(0, int(LANMODE_MAX - (now - since)))
+        st['busy'] = bool(LANMN.get('act') and now - LANMN['act'] < 120)
     return st
 
 
@@ -3001,6 +3039,7 @@ def lanmode_enter():
         if st.get('on'):
             st['already'] = True
             LANMN['since'] = LANMN.get('since') or time.time()
+            LANMN['last'] = time.time()   # v5.12.2：再点一次「进入」= 续时
             return st
         host = st.get('lan') or {}
         if not host or not host.get('ip'):
@@ -3042,6 +3081,10 @@ def lanmode_enter():
             _hr(['nsenter', '-t', pid, '-n', 'ip', 'route', 'replace', '255.255.255.255/32', 'dev', iface])
             _hr(['nsenter', '-t', pid, '-n', 'ip', 'route', 'replace', '224.0.0.0/4', 'dev', iface])
         LANMN['since'] = time.time()
+        LANMN['last'] = LANMN['since']
+        LANMN['act'] = 0.0
+        LANMN['net'] = None
+        LANMN['iface'] = iface or ''
         log('lanmode: enter ok ip=' + cip + ' iface=' + (iface or '?') + ' lan=' + host['cidr'] + ' parent=' + host['iface'])
         st = lanmode_status()
         st['ok'] = True
@@ -3053,6 +3096,10 @@ def lanmode_exit():
         rc, out, err = _hr(['docker', 'network', 'disconnect', '-f', LANNET, CONTAINER])
         _hr(['docker', 'network', 'rm', LANNET])
         LANMN['since'] = 0.0
+        LANMN['last'] = 0.0
+        LANMN['act'] = 0.0
+        LANMN['net'] = None
+        LANMN['iface'] = ''
         log('lanmode: exit rc=' + str(rc) + ' ' + ((err or out) or '')[:120])
         st = lanmode_status()
         st['ok'] = True
@@ -3060,12 +3107,31 @@ def lanmode_exit():
 
 
 def lanmode_watch():
-    """TTL 兜底：进了同网模式忘了退 → 到点自动拆（LANMODE_TTL 秒）。"""
+    """v5.12.2 兜底（用户：1 小时可能不够，网络拥堵 / 聊天记录大）：
+    空闲超时 —— 每 20s 看容器 LAN 网卡的收/发字节数，有变化就续时（LANMN['last'] = now）；
+    超过 LANMODE_TTL（默认 60 分钟）没有流量才自动退出；单次最长 LANMODE_MAX（默认 6 小时）到点强制退出。"""
     while True:
         time.sleep(20)
         try:
-            if LANMN.get('since') and time.time() - LANMN['since'] > LANMODE_TTL:
-                log('lanmode: ttl expired, auto exit')
+            if not LANMN.get('since'):
+                lanmode_status()   # v5.12.2：重启后懒初始化（容器还挂着 wx-lan → 补记 since/last/iface）
+                if not LANMN.get('since'):
+                    continue
+            now = time.time()
+            cur = _ctr_lan_stats()
+            if cur is not None:
+                if LANMN.get('net') is None:
+                    LANMN['net'] = cur      # 基线
+                elif cur != LANMN['net']:
+                    LANMN['net'] = cur
+                    LANMN['last'] = now     # 还在传 → 续时
+                    LANMN['act'] = now
+            last = LANMN.get('last') or LANMN.get('since') or now
+            if now - last > LANMODE_TTL:
+                log('lanmode: idle %ds > ttl, auto exit' % int(now - last))
+                lanmode_exit()
+            elif now - (LANMN.get('since') or now) > LANMODE_MAX:
+                log('lanmode: max %ds reached, auto exit' % int(LANMODE_MAX))
                 lanmode_exit()
         except Exception as ex:
             log('lanmode_watch: ' + repr(ex))

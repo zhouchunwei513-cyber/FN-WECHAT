@@ -1540,8 +1540,13 @@
     var lan = r.lan || {};
     var lin = lan.ip ? (lan.ip + '/' + lan.plen + '（' + lan.iface + '）') : '未知';
     if (r.on) {
-      var left = r.left ? ('，约 ' + Math.max(1, Math.round(r.left / 60)) + ' 分钟后自动退出') : '';
-      clStat.textContent = '✅ 已进入同网模式：容器本机 IP ' + (r.ip || '?') + '（' + (r.iface || 'eth1') + '），NAS 局域网 ' + lin + left + '。现在去手机微信操作。';
+      // v5.12.2：不再 1 小时一刀切 —— 空闲 TTL（无传输才退）+ 有流量自动续时，单次最长 6 小时
+      var mx = r.max ? Math.round(r.max / 60) : 360;
+      var msg = '✅ 已进入同网模式：容器本机 IP ' + (r.ip || '?') + '（' + (r.iface || 'eth1') + '），NAS 局域网 ' + lin + '。';
+      if (r.busy) msg += '正在传输（自动续时）；';
+      else if (r.left) msg += '无传输 ' + Math.max(1, Math.round(r.left / 60)) + ' 分钟后自动退出，有传输会自动续时；';
+      msg += '本次最长 ' + mx + ' 分钟' + (r.capLeft !== undefined ? '（还剩约 ' + Math.max(1, Math.round(r.capLeft / 60)) + ' 分钟）' : '') + '。现在去手机微信操作。';
+      clStat.textContent = msg;
     } else {
       clStat.textContent = '○ 未进入同网模式。NAS 局域网：' + lin + '。手机连同一 WiFi 时点「进入同网模式」。';
     }
