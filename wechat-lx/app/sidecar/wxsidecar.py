@@ -425,6 +425,11 @@ def dialog_ids():
     out = []
     for w in pelorus_windows():
         t = w.get('title') or ''
+        # v5.12.4（用户 19:26）：排除「选择文件夹」——微信 设置→账号与存储→存储位置「更改」弹的选目录框
+        # （选的是 NAS 上的目录）；旧写法 '选择文件' in t 把「选择文件夹」也当成发送文件的框给接管了，
+        # 客户端就弹成了本机资源管理器。
+        if ('文件夹' in t) or ('目录' in t) or ('Folder' in t) or ('Directory' in t):
+            continue
         if ('选择文件' in t) or t.startswith('打开') or ('Select' in t):
             out.append((w.get('id'), t))
     return out
