@@ -75,6 +75,9 @@ OP_LABEL = {
     ('GET', '/api/dlq/file'): '下载队列文件',
     ('POST', '/api/dlq/done'): '处理下载队列',
     ('POST', '/api/pick/cancel'): '取消微信选文件',
+    # v5.12（2026-12-25）：聊天记录导入/导出「临时同网模式」
+    ('POST', '/api/lanmode/enter'): '进入聊天记录同网模式',
+    ('POST', '/api/lanmode/exit'): '退出聊天记录同网模式',
 }
 
 
@@ -2875,6 +2878,199 @@ def clipwatch_loop():
         time.sleep(30)
 
 
+# ---- v5.12（2026-12-25 用户）：聊天记录「导入 / 导出」临时同网模式 ----
+#   微信的聊天记录导入/导出只走局域网发现（UDP 广播 / mDNS）+ 直连，必须手机与微信实例
+#   在同一广播域。微信实例在 docker 桥（172.17.x）里，跟宿主机 LAN（如 192.168.31.x）
+#   不是一个广播域 → 微信用「不在同一网络」拒绝。本模式临时给容器接一块 LAN 的 macvlan
+#   网卡（eth1），并把 255.255.255.255/32、224.0.0.0/4 路由指到 eth1，让同 WiFi 的手机能
+#   发现它；退出时断开网卡并把临时网络删掉。docker 命令跑在宿主机（侧车是宿主机 root 进程）。
+LANNET = os.environ.get('WX_LAN_NET', 'wx-lan')
+LANMODE_TTL = int(os.environ.get('WX_LANMODE_TTL', '3600') or 3600)
+LANMN = {'since': 0.0}
+LANMODE_LOCK = threading.Lock()
+
+
+def _hr(cmd, timeout=20):
+    """宿主命令：返回 (rc, stdout, stderr)。"""
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return p.returncode, (p.stdout or '').strip(), (p.stderr or '').strip()
+    except Exception as ex:
+        return 255, '', repr(ex)[:200]
+
+
+def lan_host_net():
+    """宿主机物理局域网：{iface, ip, plen, gw, cidr}（跳过 docker 桥 / tailscale 等虚拟网卡）。"""
+    rc, out, _ = _hr(['ip', '-4', '-o', 'addr', 'show', 'scope', 'global'])
+    rc2, rd, _ = _hr(['ip', 'route', 'show', 'default'])
+    gws = {}
+    for ln in rd.splitlines():
+        m = re.search(r'^default\s+via\s+(\d+\.\d+\.\d+\.\d+)\s+dev\s+(\S+)', ln)
+        if m:
+            gws.setdefault(m.group(2).split('@')[0], m.group(1))
+    best = None
+    for ln in out.splitlines():
+        m = re.search(r'^\d+:\s+(\S+)\s+inet\s+(\d+\.\d+\.\d+\.\d+)/(\d+)', ln)
+        if not m:
+            continue
+        ifn = m.group(1).split('@')[0]
+        ip, plen = m.group(2), int(m.group(3))
+        if ifn.startswith(('docker', 'br-', 'veth', 'virbr', 'tailscale', 'lo', 'dummy')):
+            continue
+        item = {'iface': ifn, 'ip': ip, 'plen': plen, 'gw': gws.get(ifn, '')}
+        if item['gw']:
+            best = item
+            break
+        if best is None:
+            best = item
+    if not best:
+        return {}
+    best['cidr'] = '%s/%d' % (best['ip'], best['plen'])
+    return best
+
+
+def lan_pick_ip(ip, plen):
+    """在 LAN 子网里挑一个空闲地址（跳过宿主 IP、ping 不通且无 neigh 记录）。"""
+    try:
+        import ipaddress
+        net = ipaddress.ip_network(ip + '/' + str(plen), strict=False)
+        total = max(0, net.num_addresses - 2)
+        hosts = list(net.hosts())
+        cands = list(reversed(hosts[-24:]))
+    except Exception:
+        return ''
+    for c in cands:
+        s = str(c)
+        if s == ip:
+            continue
+        rc, out, _ = _hr(['ip', 'neigh', 'show', s], timeout=5)
+        if out.strip():
+            continue
+        rc, _, _ = _hr(['ping', '-c', '1', '-W', '1', s], timeout=4)
+        if rc == 0:
+            continue
+        return s
+    return ''
+
+
+def _ctr_pid():
+    rc, out, _ = _hr(['docker', 'inspect', '-f', '{{.State.Pid}}', CONTAINER])
+    return out.strip() if rc == 0 else ''
+
+
+def _ctr_iface_for(ip):
+    pid = _ctr_pid()
+    if not pid or pid == '0':
+        return ''
+    rc, out, _ = _hr(['nsenter', '-t', pid, '-n', 'ip', '-o', '-4', 'addr', 'show'])
+    for ln in out.splitlines():
+        if (' ' + ip + '/') in ln:
+            m = re.search(r'^\d+:\s+(\S+)', ln)
+            if m:
+                return m.group(1).split('@')[0]
+    return ''
+
+
+def _ctr_nets():
+    rc, out, _ = _hr(['docker', 'inspect', '-f', '{{json .NetworkSettings.Networks}}', CONTAINER])
+    try:
+        return json.loads(out or '{}') or {}
+    except Exception:
+        return {}
+
+
+def lanmode_status():
+    host = lan_host_net()
+    st = {'ok': True, 'on': False, 'net': LANNET, 'ip': '', 'iface': '', 'ttl': LANMODE_TTL, 'left': 0,
+          'lan': host, 'ctr': CONTAINER}
+    nets = _ctr_nets()
+    if LANNET in nets:
+        st['on'] = True
+        st['ip'] = (nets.get(LANNET) or {}).get('IPAddress') or ''
+        st['iface'] = _ctr_iface_for(st['ip']) if st['ip'] else ''
+        if LANMN.get('since'):
+            st['left'] = max(0, int(LANMODE_TTL - (time.time() - LANMN['since'])))
+        else:
+            st['left'] = LANMODE_TTL
+    return st
+
+
+def lanmode_enter():
+    with LANMODE_LOCK:
+        st = lanmode_status()
+        if st.get('on'):
+            st['already'] = True
+            LANMN['since'] = LANMN.get('since') or time.time()
+            return st
+        host = st.get('lan') or {}
+        if not host or not host.get('ip'):
+            return {'ok': False, 'on': False, 'reason': '找不到宿主机的局域网网卡'}
+        if not host.get('gw'):
+            return {'ok': False, 'on': False, 'reason': '宿主机局域网没有默认网关'}
+        try:
+            import ipaddress
+            net = ipaddress.ip_network(host['cidr'], strict=False)
+        except Exception as ex:
+            return {'ok': False, 'on': False, 'reason': '网段解析失败：' + repr(ex)[:120]}
+        rc, out, err = _hr(['docker', 'network', 'inspect', LANNET])
+        if rc != 0:
+            rc, out, err = _hr(['docker', 'network', 'create', '-d', 'macvlan', '--subnet', str(net),
+                                '--gateway', host['gw'], '-o', 'parent=' + host['iface'], LANNET])
+            if rc != 0:
+                return {'ok': False, 'on': False, 'reason': '创建 macvlan 网络失败：' + ((err or out) or '')[:200]}
+        else:
+            # 旧网络（参数可能不对）：只当它是 macvlan 且父接口/网段一致才复用，否则重建
+            rc2, o2, _ = _hr(['docker', 'network', 'inspect', LANNET, '-f', '{{.Driver}}|{{index .Options "parent"}}|{{range .IPAM.Config}}{{.Subnet}}{{end}}'])
+            if 'macvlan' not in o2 or host['iface'] not in o2 or str(net) not in o2:
+                _hr(['docker', 'network', 'rm', LANNET])
+                rc, out, err = _hr(['docker', 'network', 'create', '-d', 'macvlan', '--subnet', str(net),
+                                    '--gateway', host['gw'], '-o', 'parent=' + host['iface'], LANNET])
+                if rc != 0:
+                    return {'ok': False, 'on': False, 'reason': '重建 macvlan 网络失败：' + ((err or out) or '')[:200]}
+        cip = lan_pick_ip(host['ip'], host['plen'])
+        if not cip:
+            _hr(['docker', 'network', 'rm', LANNET])
+            return {'ok': False, 'on': False, 'reason': '子网里没找到空闲地址'}
+        rc, out, err = _hr(['docker', 'network', 'connect', '--ip', cip, LANNET, CONTAINER])
+        if rc != 0:
+            _hr(['docker', 'network', 'rm', LANNET])
+            return {'ok': False, 'on': False, 'reason': '给容器接网卡失败：' + ((err or out) or '')[:200]}
+        iface = _ctr_iface_for(cip)
+        pid = _ctr_pid()
+        if iface and pid and pid != '0':
+            # 容器里没有 ip 命令 → 宿主 nsenter 进容器 netns 加路由：全局广播 + 组播走新网卡
+            _hr(['nsenter', '-t', pid, '-n', 'ip', 'route', 'replace', '255.255.255.255/32', 'dev', iface])
+            _hr(['nsenter', '-t', pid, '-n', 'ip', 'route', 'replace', '224.0.0.0/4', 'dev', iface])
+        LANMN['since'] = time.time()
+        log('lanmode: enter ok ip=' + cip + ' iface=' + (iface or '?') + ' lan=' + host['cidr'] + ' parent=' + host['iface'])
+        st = lanmode_status()
+        st['ok'] = True
+        return st
+
+
+def lanmode_exit():
+    with LANMODE_LOCK:
+        rc, out, err = _hr(['docker', 'network', 'disconnect', '-f', LANNET, CONTAINER])
+        _hr(['docker', 'network', 'rm', LANNET])
+        LANMN['since'] = 0.0
+        log('lanmode: exit rc=' + str(rc) + ' ' + ((err or out) or '')[:120])
+        st = lanmode_status()
+        st['ok'] = True
+        return st
+
+
+def lanmode_watch():
+    """TTL 兜底：进了同网模式忘了退 → 到点自动拆（LANMODE_TTL 秒）。"""
+    while True:
+        time.sleep(20)
+        try:
+            if LANMN.get('since') and time.time() - LANMN['since'] > LANMODE_TTL:
+                log('lanmode: ttl expired, auto exit')
+                lanmode_exit()
+        except Exception as ex:
+            log('lanmode_watch: ' + repr(ex))
+
+
 class H(BaseHTTPRequestHandler):
     server_version = "wxsidecar/5.4.0"
     protocol_version = "HTTP/1.1"
@@ -2960,6 +3156,9 @@ class H(BaseHTTPRequestHandler):
         try:
             if p == "/health":
                 self._send(200, {"ok": True, "port": PORT, "tls": TLS_PORT, "data": DATA, "api": API, "container": CONTAINER, "up": int(time.time() - START)})
+            elif p == "/api/lanmode/status":
+                # v5.12：聊天记录同网模式状态（不记 oplog）
+                self._send(200, lanmode_status())
             elif p == "/api/oplog":
                 # v5.10.3：操作日志（新的在前）；?limit=200&only_fail=1
                 try:
@@ -3340,6 +3539,11 @@ class H(BaseHTTPRequestHandler):
                 req = urllib.request.Request(API + "/api/pelorus" + sub, data=body, headers={"Content-Type": "application/json"})
                 with urllib.request.urlopen(req, timeout=120) as r:
                     self._send(200, r.read())
+            elif p == "/api/lanmode/enter":
+                # v5.12：聊天记录「临时同网模式」——给容器临时接一块 LAN macvlan 网卡
+                self._send(200, lanmode_enter())
+            elif p == "/api/lanmode/exit":
+                self._send(200, lanmode_exit())
             elif p == "/api/pick/cancel":
                 PICK['pending'] = False
                 closed = dismiss_dialogs()
@@ -3526,6 +3730,7 @@ def main():
     threading.Thread(target=save_watch, daemon=True).start()
     threading.Thread(target=bubbles_bg, daemon=True).start()
     threading.Thread(target=sweep_loop, daemon=True).start()
+    threading.Thread(target=lanmode_watch, daemon=True).start()
     srv = ThreadingHTTPServer(("0.0.0.0", PORT), H)
     srv.daemon_threads = True
     srv.serve_forever()

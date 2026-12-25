@@ -966,6 +966,7 @@
   var hBtn = null, hPanel = null, hOpen = false, hTab = 'history', hTimer = null;
   var histBox = null, histEmpty = null, cfgIn = null, cfgStatus = null, cfgHost = null;
   var opBox = null, opEmpty = null;
+  var clStat = null, clEnter = null, clExit = null;
   var locBox = null, locEmpty = null, locDir = '';
   var cfgLocalIn = null, cfgLocalStatus = null;
   var TABS = {};
@@ -1099,6 +1100,7 @@
     mkTab('history', '传输历史');
     mkTab('settings', '中转设置');
     mkTab('oplog', '操作日志');
+    mkTab('chatlog', '聊天记录');
     hPanel.appendChild(tabs);
 
     var body = el('div', '', '');
@@ -1424,6 +1426,38 @@
     opWrap.appendChild(opEmpty);
     body.appendChild(opWrap);
 
+    // ---- v5.12（2026-12-25 用户）：聊天记录（导入 / 导出）页 —— 临时同网模式 ----
+    var clWrap = el('div', '', '');
+    clWrap.id = 'wxh-tab-chatlog';
+    clWrap.style.display = 'none';
+    var clLabel = el('div', '', '微信的「聊天记录导入 / 导出」只走局域网发现（没有公网中继）：手机和微信必须同一个 WiFi / 局域网。微信在 NAS 的 docker 里（172.17.x），跟家里局域网不是一个广播域 → 点「进入同网模式」临时给容器接一块家里 LAN 的网卡，手机连家里 WiFi 就能导；用完点「退出同网模式」复原。');
+    clLabel.className = 'wxh-label';
+    clWrap.appendChild(clLabel);
+    clStat = el('div', '', '状态读取中…');
+    clStat.className = 'wxh-empty wxh-empty-hint';
+    clWrap.appendChild(clStat);
+    var clRow = el('div', '', '');
+    clRow.className = 'wxh-row';
+    clEnter = el('button', '', '进入同网模式');
+    clEnter.className = 'wxh-btn';
+    clEnter.addEventListener('click', function () { lanmodeDo('enter'); });
+    clExit = el('button', '', '退出同网模式');
+    clExit.className = 'wxh-btn';
+    clExit.addEventListener('click', function () { lanmodeDo('exit'); });
+    clRow.appendChild(clEnter);
+    clRow.appendChild(clExit);
+    clWrap.appendChild(clRow);
+    var clS1 = el('div', '', '① 手机导到电脑（导入）：手机微信 → 我 → 设置 → 聊天记录管理 → 导入与导出 → 导出到电脑 → 选聊天 → 开始。电脑端会自动弹「加载聊天记录」窗口等着。');
+    clS1.className = 'wxh-empty wxh-empty-hint';
+    var clS2 = el('div', '', '② 电脑导到手机（导出）：微信左下角 ≡ → 聊天记录管理 → 导出聊天记录 → 手机微信确认。');
+    clS2.className = 'wxh-empty wxh-empty-hint';
+    var clS3 = el('div', '', '前提：手机连家里 WiFi（和 NAS 同一路由器 / 同网段，如 192.168.31.x）；手机在单位或 4G/5G 时做不了。全程微信前台、手机亮屏；导完记得点「退出同网模式」。');
+    clS3.className = 'wxh-empty wxh-empty-hint';
+    clWrap.appendChild(clS1);
+    clWrap.appendChild(clS2);
+    clWrap.appendChild(clS3);
+    body.appendChild(clWrap);
+
     hPanel.appendChild(body);
     document.body.appendChild(hBtn);
     document.body.appendChild(hPanel);
@@ -1449,14 +1483,17 @@
     var h = document.getElementById('wxh-tab-history');
     var s = document.getElementById('wxh-tab-settings');
     var o = document.getElementById('wxh-tab-oplog');
+    var c = document.getElementById('wxh-tab-chatlog');
     if (h) h.style.display = (key === 'history') ? '' : 'none';
     if (s) s.style.display = (key === 'settings') ? '' : 'none';
     if (o) o.style.display = (key === 'oplog') ? '' : 'none';
+    if (c) c.style.display = (key === 'chatlog') ? '' : 'none';
     Object.keys(TABS).forEach(function (k) {
       TABS[k].className = 'wxh-tab' + (k === key ? ' wxh-tab-on' : '');
     });
     if (key === 'history') { loadHistory(); loadLocal(); }
     else if (key === 'oplog') { loadOplog(); }
+    else if (key === 'chatlog') { lanmodeRefresh(); }
     else { loadCfg(); loadNasUsage(); loadLocalUsage(); }
     refreshStatus();
   }
@@ -1469,12 +1506,14 @@
     if (hOpen) {
       if (hTab === 'history') { loadHistory(); loadLocal(); }
       else if (hTab === 'oplog') { loadOplog(); }
+      else if (hTab === 'chatlog') { lanmodeRefresh(); }
       else { loadCfg(); loadNasUsage(); loadLocalUsage(); }
       refreshStatus();
       hTimer = setInterval(function () {
         if (!hOpen) return;
         if (hTab === 'history') { loadHistory(); loadLocal(); }
         else if (hTab === 'oplog') { loadOplog(); }
+        else if (hTab === 'chatlog') { lanmodeRefresh(); }
         refreshStatus();   // v5.8（D10）：状态条也自动刷新
       }, 3000);
     }
@@ -1565,6 +1604,46 @@
 
   // ---- v5.10.3：操作日志（侧车 /api/oplog）—— 每条带成功/失败判定 ----
   var OP_LIMIT = 200;
+
+  // ---- v5.12（2026-12-25 用户）：聊天记录「导入 / 导出」临时同网模式 ----
+  function lanmodeRender(r) {
+    if (!clStat) return;
+    if (!r || !r.ok) { clStat.textContent = '状态读取失败：' + ((r && r.reason) || '未知'); return; }
+    var lan = r.lan || {};
+    var lin = lan.ip ? (lan.ip + '/' + lan.plen + '（' + lan.iface + '）') : '未知';
+    if (r.on) {
+      var left = r.left ? ('，约 ' + Math.max(1, Math.round(r.left / 60)) + ' 分钟后自动退出') : '';
+      clStat.textContent = '✅ 已进入同网模式：容器本机 IP ' + (r.ip || '?') + '（' + (r.iface || 'eth1') + '），NAS 局域网 ' + lin + left + '。现在去手机微信操作。';
+    } else {
+      clStat.textContent = '○ 未进入同网模式。NAS 局域网：' + lin + '。手机连同一 WiFi 时点「进入同网模式」。';
+    }
+    if (clEnter) clEnter.disabled = !!r.on;
+    if (clExit) clExit.disabled = !r.on;
+  }
+
+  function lanmodeRefresh() {
+    if (!clStat) return;
+    apiGet('/api/lanmode/status', 8000).then(lanmodeRender).catch(function () {
+      clStat.textContent = '状态读取失败（侧车未响应）';
+    });
+  }
+
+  function lanmodeDo(act) {
+    if (!clStat) return;
+    var btn = act === 'enter' ? clEnter : clExit;
+    if (btn && btn.disabled) return;
+    if (btn) btn.disabled = true;
+    clStat.textContent = act === 'enter' ? '正在进入同网模式（给容器接 LAN 网卡）…' : '正在退出同网模式…';
+    apiPost('/api/lanmode/' + act).then(function (r) {
+      lanmodeRender(r);
+      if (r && r.ok) toast(act === 'enter' ? '已进入同网模式：手机连家里 WiFi 后去微信导出/导入' : '已退出同网模式');
+      else toast('操作失败：' + ((r && r.reason) || '未知'));
+    }).catch(function (e) {
+      clStat.textContent = '操作失败：' + String((e && e.message) || e);
+      if (btn) btn.disabled = false;
+    });
+  }
+
   function loadOplog() {
     if (!opBox) return;
     apiGet('/api/oplog?limit=' + OP_LIMIT, 8000).then(function (r) {

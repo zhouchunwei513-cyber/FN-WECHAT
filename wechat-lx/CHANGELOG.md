@@ -1,3 +1,19 @@
+## v5.12.0（2026-12-25）
+
+- **新：聊天记录「导入 / 导出」—— 临时同网模式**（用户 18:04：「导入聊天记录必须在同一局域网吗，我在单位机局域网导入聊天记录失败」→「按你的建议来」）。
+  - 背景：微信 4.x 的聊天记录导入/导出只在**同一局域网**做设备发现（没有公网中继）；微信在 NAS 的 docker（172.17.x）里，
+    和家里/单位局域网不是同一个广播域 → 手机和 NAS 在同一 WiFi 也永远发现不了。
+  - 侧车（`app/sidecar/wxsidecar.py`）新增：
+    - `GET /api/lanmode/status`、`POST /api/lanmode/enter`、`POST /api/lanmode/exit`；
+    - 进入：`docker network create -d macvlan --subnet=<NAS LAN> --gateway=<gw> -o parent=<iface> wx-lan` → `docker network connect --ip 192.168.31.x wx-lan wechat-lx` → `nsenter … ip route replace 255.255.255.255/32 dev eth1`、`ip route replace 224.0.0.0/4 dev eth1`（只在局域网网卡上放广播/组播；默认路由仍走 eth0，不影响微信联网）；
+    - 自动挑 LAN IP（跳过 NAS 自己 / ARP 表里已占用），`WX_LANMODE_TTL`（默认 3600s）到点自动退出；`WX_LAN_NET` 可改网络名；
+    - 退出：disconnect + `docker network rm wx-lan`，容器恢复只有 eth0；
+    - 操作日志登记这两条（进入/退出聊天记录同网模式）。
+  - 面板（`app/vm/webroot/fnos-drop.js`）：新增「聊天记录」标签页，显示 NAS 局域网信息与当前是否同网模式，两个按钮「进入同网模式 / 退出同网模式」，
+    并写清操作步骤（手机→设置→聊天记录管理→导入与导出→导出到电脑；电脑端左下角 ≡→聊天记录管理→导出聊天记录）和前提（手机必须连家里 WiFi 同网段）。
+  - `index.html`：资源版本 `?v=5.5.6`。
+  - 实测：enter → 容器多出 eth1（192.168.31.254）且 192.168.31.0/24、224.0.0.0/4、255.255.255.255/32 走 eth1；exit → eth1 与 wx-lan 网络消失；面板页 6081 正常返回 ?v=5.5.6。
+
 ## v5.11.1（2026-12-25）
 
 - **修：发送文件的三种方式（复制、拖拽、点微信「发送文件」按钮）都不顺畅、很慢**（用户 16:57 反馈「都不那么顺畅」「反应很慢」）。
