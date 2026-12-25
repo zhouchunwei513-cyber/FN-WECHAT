@@ -24,6 +24,11 @@ JOB = {'id': 0, 'stage': 'idle', 'pct': 0, 'msg': '', 'name': '', 'ok': None, 't
 JLOCK = threading.Lock()
 # 用户在微信里点「发送文件」→ 远端弹选择框 → 这里置 pending，网页侧据此弹本机资源管理器
 PICK = {'pending': False, 'ts': 0.0, 'sending': False}
+# v5.11.1（2026-12-25）：发送串行锁 —— 并发的 /api/send 会互抢同一个「选择文件」对话框，
+# 还会把对方手里的 pelorus ref 全部作废（任何一次 look 都会让旧 ref 失效）。实测 2 个文件一起送
+# 时单次从 15 秒拖到 60 秒且频频失败 → 这里排队，一次只送一个；后到的把 wait 计数记下来。
+SEND_LOCK = threading.Lock()
+SEND_Q = {'wait': 0}
 # 下行文件桥：微信收到的文件会落在 <data>/xwechat_files/<wxid>/msg/file/<YYYY-MM>/
 # 侧车把它们排进交接队列，客户端每 2 秒拉 /api/handoff 下载到本机「下载\微信助手」
 HOFF = {'queue': [], 'seen': {}, 'uploads': {}, 'seq': 0}
@@ -147,7 +152,12 @@ def job_line(cur):
 
 def job_dict():
     with JLOCK:
-        return dict(JOB)
+        d = dict(JOB)
+    # v5.11.2：页面读的是 job.step（单个字符串）；JOB 改存 steps 历史数组后就没再给 step，
+    # 页面拿到的一直是 undefined → 「已放入输入框」判定 / 「wx upload done」认不出来 → 卡片挂 10 分钟不消失
+    _st = d.get('steps') or []
+    d['step'] = _st[-1] if _st else ''
+    return d
 
 
 def hoff_note_upload(name, size):
@@ -374,13 +384,24 @@ def pelorus_windows():
 
 
 def pelorus_main():
+    # v5.11.2：微信的「设置」「聊天记录迁移与备份」「加载聊天记录」等子窗口 app_id 也是 wechat、尺寸也同样是全屏，
+    # 旧逻辑只看 app_id + 面积会挑错（实测挑到 #107 → look 回来是「设置」的控件树 → 被误判「没有打开的会话」）。
+    # 先按标题精确取主窗口（微信 / WeChat），没有再退回原来的 app_id 兜底。
+    wins = pelorus_windows()
+    def _area(w):
+        r = w.get('rect') or [0, 0, 0, 0]
+        return int(r[2]) * int(r[3])
+    for pred in (lambda w: (w.get('title') or '') in ('微信', 'WeChat'),
+                 lambda w: (w.get('title') or '').startswith('微信')):
+        cand = [w for w in wins if pred(w)]
+        if cand:
+            return max(cand, key=_area).get('id')
     best = None
-    for w in pelorus_windows():
+    for w in wins:
         aid = (w.get('app_id') or '').lower()
         t = w.get('title') or ''
         if aid == 'wechat' or t.startswith('微信') or t == 'WeChat':
-            r = w.get('rect') or [0, 0, 0, 0]
-            a = int(r[2]) * int(r[3])
+            a = _area(w)
             if best is None or a > best[0]:
                 best = (a, w.get('id'))
     return best[1] if best else None
@@ -1786,6 +1807,13 @@ def wait_path_filled(dlg, path, secs=2.5):
         t = look(dlg)
         if path in t or (base and ('"' + base) in t):
             return True
+        # v5.11.1：无障碍树不一定读得输入框里的值（文件名在列表里也常在屏外看不到）——
+        # 「打开」按钮从 disabled 变成可用，才是「路径已写进输入框且有效」的可靠信号
+        for ln in (t or '').splitlines():
+            if 'button' in ln and ('打开' in ln or 'Open' in ln):
+                if 'disabled' not in ln:
+                    return True
+                break
         time.sleep(0.3)
     return False
 
@@ -1814,7 +1842,7 @@ def pick_watch():
     while True:
         time.sleep(1.0)
         try:
-            if PICK['sending']:
+            if PICK['sending'] or SEND_LOCK.locked():
                 continue
             ds = dialog_ids()
             if ds:
@@ -1855,12 +1883,23 @@ def send_btn_state(txt):
 
 
 def send_file(name):
+    # v5.11.1：一次只让一个 /api/send 进微信 —— 队列中的请求等前一个做完（客户端 fetch 无超时，能等）
+    if not SEND_LOCK.acquire(False):
+        SEND_Q['wait'] += 1
+        log('send: queued ' + name + ' (waiting=' + str(SEND_Q['wait']) + ')')
+        try:
+            SEND_LOCK.acquire()
+        finally:
+            SEND_Q['wait'] -= 1
+            log('send: dequeue ' + name)
     PICK['sending'] = True
+    PICK['pending'] = False
     try:
         return _send_file(name)
     finally:
         PICK['sending'] = False
         PICK['pending'] = False
+        SEND_LOCK.release()
 
 
 def send_pick_open(refs):
@@ -1925,7 +1964,7 @@ def wx_file_landed(txt, name):
     return False
 
 
-def watch_wx_upload(name, gen):
+def watch_wx_upload(name, gen, base_cnt=0):
     """盯微信自己那条「正在上传 NN%」，直到消息落地 / 被取消 / 超时"""
     t0 = time.time()
     seen = False
@@ -1938,6 +1977,8 @@ def watch_wx_upload(name, gen):
         jb = job_dict()
         if jb.get('name') != name or jb.get('stage') in ('send', 'fail', 'upload-fail'):
             return      # 换了一次新的发送 / 这条已经被判失败
+        if SEND_LOCK.locked():
+            continue    # v5.11.1：有发送在进行时别 look —— 每次 look 都会把对方的 pelorus ref 作废
         if time.time() - t0 > (WX_UP_MAX if seen else WX_UP_WAIT):
             if seen:
                 set_job(stage='done', pct=100, ok=True, step='wx upload unconfirmed',
@@ -1957,6 +1998,14 @@ def watch_wx_upload(name, gen):
                 set_job(stage='upload', pct=p, ok=None, step='wx upload ' + str(p),
                         msg='微信正在上传 %d%%' % p)
             continue
+        # v5.11.2：小文件传得太快，1.2s 一次的 look 一次都看不到「上传中 NN%」——
+        # 消息列表里这个名字的出现次数比「刚挂上时」多，就说明已经发出去了
+        if txt.count(name) > base_cnt:
+            set_job(stage='done', pct=100, ok=True, step='wx upload done',
+                    msg='已发送：' + name + '（微信上传完成）')
+            log('wx upload done ' + name + ' (cnt ' + str(base_cnt) + '->' + str(txt.count(name)) + ')')
+            oplog('微信上传文件', True, name, '已发送（微信上传完成）')
+            return
         if not seen:
             continue
         if wx_file_landed(txt, name):
@@ -1999,6 +2048,7 @@ def _send_file(name):
     sh('wmctrl -i -a ' + wid + ' ; sleep 0.6', timeout=30)
     before = chat_text()
     if before and send_btn_state(before) is None:
+        log('send: no chat open (chat_text len=%d main=%r head=%r)' % (len(before), pelorus_main(), before[:160]))
         set_job(stage='fail', pct=0, msg='当前没有打开的会话，请先在微信里点开一个聊天窗口', ok=False, step='no chat open')
         return False
     set_job(pct=30, msg='正在打开发送文件对话框', step='open send-file dialog')
@@ -2009,6 +2059,10 @@ def _send_file(name):
         return False
     attached = False
     modes = ['ref', 'paste', 'type']
+    # v5.11.2：pelorus 无障碍 type(ref) 会把中文丢掉（实测「测试-发送流程-5111.txt」→「测试--5111.txt」，
+    # 「打开」按钮一直 disabled）→ 含非 ASCII 的文件名直接走 paste（xclip 剪贴板，实测可靠）
+    if any(ord(ch) > 127 for ch in name):
+        modes = ['paste', 'type']
     for i, mode in enumerate(modes):
         set_job(pct=45, msg='对话框已打开，正在填入路径' + ('（重试）' if i else ''), step='dialog ' + str(dlg) + ' ' + mode)
         used = None
@@ -2089,7 +2143,7 @@ def _send_file(name):
     set_job(stage='done', pct=100, msg='已放入输入框，按回车发送', ok=True, step='staged' + ('' if staged else ' (unverified)'))
     # v5.10.2：挂进输入框不是终点 —— 起个线程盯微信自己那条「正在上传 NN%」，直到消息落地
     try:
-        threading.Thread(target=watch_wx_upload, args=(name, UPLOAD_WATCH['gen']), daemon=True).start()
+        threading.Thread(target=watch_wx_upload, args=(name, UPLOAD_WATCH['gen'], after.count(name)), daemon=True).start()
     except Exception as e:
         log('watch start fail ' + str(e))
     return True

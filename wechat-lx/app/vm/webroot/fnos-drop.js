@@ -379,13 +379,17 @@
     clearInterval(upTimer);
     var t0 = Date.now();
     progShow({ id: cid, title: '发送到微信', stage: '已放入输入框，按回车发送 ✓', pct: 100,
-      msg: (name || '') + ' · 微信里按回车或点「发送」', retry: retry, ttl: 600000 });
+      msg: (name || '') + ' · 微信里按回车或点「发送」', retry: retry, ttl: 120000 });
     upTimer = setInterval(function () {
       if (Date.now() - t0 > 30 * 60 * 1000) { clearInterval(upTimer); upTimer = null; return; }
       apiGet('/api/send/job', 4000).then(function (j) {
         var job = (j && j.job) || {};
-        if (job.name && name && job.name !== name) return;
         var step = String(job.step || '');
+        // v5.11.2：这一单已经不在 job 里（侧车重启变 idle / 又发了别的）→ 收卡，别挂着（用户 17:23 反馈）
+        if (!job.stage || job.stage === 'idle' || (job.name && name && job.name !== name)) {
+          progHide(cid); clearInterval(upTimer); upTimer = null;
+          return;
+        }
         if (job.stage === 'upload') {
           progShow({ id: cid, title: '发送到微信', stage: job.msg || ('微信正在上传 ' + (job.pct || 0) + '%'),
             pct: 60 + (job.pct || 0) * 0.4, msg: name, retry: retry, ttl: 600000 });
@@ -597,6 +601,7 @@
 
   function poll(name, t0) {
     var missed = 0;
+    var stagedShown = false;   // v5.11.2：staged 卡只发一次（每 500ms 重发会把 10 分钟兜底无限顺延）
     clearInterval(timer);
     timer = setInterval(function () {
       apiGet('/api/send/job').then(function (j) {
@@ -617,8 +622,11 @@
           var staged = jstep.indexOf('staged') === 0;
           if (staged) {
             // v5.10.2：挂进输入框不是终点 —— 继续轮询，等用户回车后跟「正在上传 NN%」
-            progShow({ id: 'drop', title: '发送到微信', stage: '已放入输入框，按回车发送 ✓', pct: 100,
-              msg: (job.name || name) + ' · 微信里按回车或点「发送」', retry: retryActive, ttl: 600000 });
+            if (!stagedShown) {
+              stagedShown = true;
+              progShow({ id: 'drop', title: '发送到微信', stage: '已放入输入框，按回车发送 ✓', pct: 100,
+                msg: (job.name || name) + ' · 微信里按回车或点「发送」', retry: retryActive, ttl: 120000 });
+            }
           } else {
             progDone({ id: 'drop', title: '发送到微信', stage: job.msg || '已发送 ✓',
               msg: job.name || name, ttl: jstep.indexOf('wx upload') === 0 ? 3500 : 2600 });
@@ -1410,9 +1418,10 @@
     opRow.appendChild(opRefresh);
     opRow.appendChild(opExport);
     opWrap.appendChild(opLabel);
+    // v5.11.2：刷新 / 导出放顶部（用户 17:26：放底部要一直滚到最后才够得着）
+    opWrap.appendChild(opRow);
     opWrap.appendChild(opBox);
     opWrap.appendChild(opEmpty);
-    opWrap.appendChild(opRow);
     body.appendChild(opWrap);
 
     hPanel.appendChild(body);

@@ -1,3 +1,8 @@
+## 5.4.64（2026-12-25）
+
+- 修（用户 16:57：复制、拖拽、点「发送文件」三种发送方式都不顺畅、反应很慢；配合侧车 v5.11.1 的发送排队）：
+  - `wechat-bridge.js` `sendFiles()`：`/api/send` 超时 60s → 180s。侧车现在把发送串行排队（一次只送一个文件），后一个要等前一个 7~10 秒，60s 会把正常排队误判成超时，还可能被 `classifyFailure` 报成「连不上微信容器（NAS 6082 无响应）」。
+
 ## 5.4.63（2026-12-25）
 
 - 新增（用户需求）：「导出运行日志」——微信助手面板「操作日志」页新增「⬇ 导出运行日志」按钮（`window.fnosWechat.exportRunLog()` → IPC `wechat:runlog-export`），一个 txt 里含：[1] 主进程显示环境（所有显示器 bounds/workArea/scaleFactor/rotation + 鼠标屏幕坐标 + 微信窗口 bounds/zoom）；[2] 页面运行日志（`fnos-drop.js` 的 `__wxRunLogDump()`：显示/DPI/指针映射/分辨率/操作）；[3] 桥/侧车状态；[4] 侧车操作日志（`/api/oplog?limit=500`）；[5] 侧车服务日志尾部（`/api/sidecar/log?lines=400`）；[6] 客户端日志文件尾部 400 行。默认保存到「下载」目录 `FN-WECHAT-运行日志-<时间戳>.txt`。
