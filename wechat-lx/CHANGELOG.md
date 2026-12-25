@@ -1,3 +1,11 @@
+## v5.10.8（2026-12-25）
+
+- **锁住微信窗口右上角 4 个按钮（置顶 / 最小化 / 还原 / 关闭）**（用户反馈：很多人点了最小化 / 关闭后不知道怎么恢复窗口）：
+  - 新增 `app/vm/winlock.py`：在微信主窗（class=wechat、标题「微信」）右上角盖一个 180×36 的 InputOnly X 子窗口（override-redirect，不显示、不进 WM），把落在 4 个按钮上的鼠标事件全部吞掉 → 点了没反应。0.5s 轮询窗口位置 / 尺寸，窗口变了跟着挪；微信窗口重建会自动跟到新窗口上。日志 `/config/winlock.log`。
+  - 安全网：如果微信主窗仍然被最小化（IsUnMapped），自动 `wmctrl -i -a` 拉回来。
+  - `cmd/main`：`docker run` 加 `-v $APPDEST/vm/winlock.py:/opt/winlock.py:ro`；`start_fit()` 里随 fitwin 一起 `docker exec -d python3 /opt/winlock.py`。
+  - 实测（容器 1086x576）：xdotool 点「关闭」按钮位（1063,18）→ 窗口仍 IsViewable、活动窗仍是「微信」，日志 `swallow click #1`。
+
 ## v5.10.7（2026-12-19）
 
 - **修「首次安装向导卡住不动」**（用户截图：第 2 步显示「微信安装包下载完成（221 MB）」后页面不动，点第 3 步没反应）：

@@ -146,6 +146,10 @@ start_fit(){
   [ -f "$APPDEST/vm/fitwin.sh" ] || return 0
   docker exec -d "$CONTAINER" bash /opt/fitwin.sh >/dev/null 2>&1
   log 'fit: 已启动「微信窗口铺满」守护'
+  if [ -f "$APPDEST/vm/winlock.py" ]; then
+    docker exec -d "$CONTAINER" python3 /opt/winlock.py >/dev/null 2>&1
+    log 'winlock: 已启动「窗口按钮锁」守护'
+  fi
 }
 
 # ---------- 容器 ----------
@@ -165,7 +169,7 @@ start_container(){
     -e AUTO_START_WECHAT=true \
     -e SELKIES_WEB_ROOT=/opt/webroot \
     -e SELKIES_KEYFRAME_INTERVAL=2 \
-    -v "$DATA:/config" -v "$ENTRY_FILE:/wechat-container-start:ro" -v "$APPDEST/vm/fitwin.sh:/opt/fitwin.sh:ro" \
+    -v "$DATA:/config" -v "$ENTRY_FILE:/wechat-container-start:ro" -v "$APPDEST/vm/fitwin.sh:/opt/fitwin.sh:ro" -v "$APPDEST/vm/winlock.py:/opt/winlock.py:ro" \
     -v "$APPDEST/vm/webroot:/opt/webroot:ro" \
     "$IMAGE" >> "$LOG" 2>&1
   local rc=$?
