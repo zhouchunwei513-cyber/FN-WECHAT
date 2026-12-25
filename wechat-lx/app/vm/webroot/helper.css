@@ -101,6 +101,7 @@
 .wxh-btn-primary:hover { filter: brightness(1.08); }
 
 /* ---------- 2. 微信助手按钮 + 侧滑面板 ---------- */
+/* v5.11.0：悬浮球改版 —— 矢量图标 + 深蓝渐变 + 玻璃高光 + 内描边（替换原来的 emoji 球） */
 .wxh-fab {
   position: fixed;
   right: 16px;
@@ -110,26 +111,40 @@
   width: 46px;
   height: 46px;
   border-radius: 50%;
-  background: linear-gradient(135deg, rgba(78, 161, 255, .92), rgba(110, 207, 154, .92));
-  color: #06231a;
+  background:
+    radial-gradient(120% 95% at 30% 0%, rgba(255, 255, 255, .42) 0%, rgba(255, 255, 255, 0) 52%),
+    linear-gradient(150deg, #1e3a8a 0%, #2563eb 46%, #0ea5e9 100%);
+  color: #fff;
   display: flex;
   align-items: center;
   justify-content: center;
-  font-size: 20px;
   cursor: pointer;
   user-select: none;
-  box-shadow: 0 8px 22px rgba(0, 0, 0, .4);
-}
-.wxh-fab:hover { filter: brightness(1.08); }
-.wxh-fab {
   touch-action: none;
-  cursor: grab;
-  transition: box-shadow .15s ease, filter .15s ease;
+  border: 1px solid rgba(255, 255, 255, .22);
+  box-shadow:
+    0 10px 22px rgba(29, 78, 216, .38),
+    0 2px 5px rgba(2, 6, 23, .3),
+    inset 0 1px 1px rgba(255, 255, 255, .55),
+    inset 0 -4px 8px rgba(2, 6, 23, .22);
+  transition: transform .16s ease, box-shadow .16s ease, filter .16s ease;
 }
+.wxh-fab svg { display: block; width: 23px; height: 23px; pointer-events: none; filter: drop-shadow(0 1px 1px rgba(2, 6, 23, .3)); }
+.wxh-fab:hover {
+  filter: brightness(1.06);
+  transform: translateY(-1px);
+  box-shadow:
+    0 13px 26px rgba(29, 78, 216, .46),
+    0 3px 7px rgba(2, 6, 23, .32),
+    inset 0 1px 1px rgba(255, 255, 255, .6),
+    inset 0 -4px 8px rgba(2, 6, 23, .22);
+}
+.wxh-fab:active { transform: scale(.95); }
 .wxh-fab-dragging {
   cursor: grabbing;
-  filter: brightness(1.12);
-  box-shadow: 0 12px 30px rgba(0, 0, 0, .6);
+  filter: brightness(1.1);
+  transform: none;
+  box-shadow: 0 14px 30px rgba(0, 0, 0, .55);
 }
 
 .wxh-panel {
@@ -308,6 +323,3 @@
   cursor: grabbing;
 }
 
-/* v5.4.5：常驻「粘贴」球（本机剪贴板 → 微信） */
-.wxh-fab-paste{background:linear-gradient(135deg,#1f7a4d,#2f9e63)!important;color:#fff}
-.wxh-fab-paste::after{content:'';position:absolute;inset:-3px;border-radius:50%;border:1px solid rgba(47,158,99,.45)}

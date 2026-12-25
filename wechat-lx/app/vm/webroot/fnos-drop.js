@@ -963,8 +963,6 @@
 
   // ---------- 悬浮球拖拽 + 位置记忆（用户 m16833：悬浮球压住发送按钮） ----------
   var FAB_KEY = 'wxh-fab-pos';
-  var FAB_PASTE_KEY = 'wxh-fab-paste-pos';
-  var pBtn = null;
   function fabClamp(x, y) {
     var w = 46, h = 46;
     var maxX = Math.max(4, window.innerWidth - w - 4);
@@ -1039,28 +1037,17 @@
       fabApply(b, fabClamp(r.left, r.top));
     });
   }
-  // v5.4.5：把本机剪贴板直接送进微信 —— 一个常驻的「📋」球，单击即粘贴（拖动=挪位置）
-  function doPasteNow() {
-    var api = null;
-    try { api = window.fnosWechat || null; } catch (_) { api = null; }
-    if (!api || !api.paste) { toast('请在飞牛客户端里使用此功能'); return; }
-    toast('正在把本机剪贴板送进微信…');
-    try {
-      var r = api.paste();
-      if (r && typeof r.then === 'function') {
-        r.then(function (res) {
-          if (res && res.ok === false) toast('粘贴失败：' + String(res.reason || res.kind || '未知原因'));
-        }, function () { toast('粘贴失败，请重试'); });
-      }
-    } catch (_) { toast('粘贴失败，请重试'); }
-  }
-
   function buildHelper() {
     if (hPanel) return;
 
-    hBtn = el('div', '', '💬');
+    // v5.11.0：悬浮球换成矢量图标 + 玻璃高光（原来的 emoji 💬 太丑）
+    hBtn = el('div', '', '');
     hBtn.className = 'wxh-fab';
     hBtn.title = '微信助手';
+    hBtn.setAttribute('aria-label', '微信助手');
+    hBtn.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true">' +
+      '<path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z" fill="rgba(255,255,255,.2)" stroke="#fff" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>' +
+      '<circle cx="8.6" cy="11.3" r="1.05" fill="#fff"/><circle cx="12" cy="11.3" r="1.05" fill="#fff"/><circle cx="15.4" cy="11.3" r="1.05" fill="#fff"/></svg>';
     // 拖拽由 fabWireDrag 处理：拖动=移动，单击=开合面板
 
     hPanel = el('div', '', '');
@@ -1411,23 +1398,17 @@
     body.appendChild(opWrap);
 
     hPanel.appendChild(body);
-    pBtn = el('div', '', '📋');
-    pBtn.className = 'wxh-fab wxh-fab-paste';
-    pBtn.title = '单击：把本机剪贴板（文件/截图/文字）粘贴到微信；按住可拖动';
     document.body.appendChild(hBtn);
-    document.body.appendChild(pBtn);
     document.body.appendChild(hPanel);
     fabApply(hBtn, fabLoad(FAB_KEY, 0.38));
     fabWireDrag(hBtn, FAB_KEY, 0.38, toggleHelper);
-    fabApply(pBtn, fabLoad(FAB_PASTE_KEY, 0.52));
-    fabWireDrag(pBtn, FAB_PASTE_KEY, 0.52, doPasteNow);
 
     /* v5.4.2：面板开着时点面板外面直接收起（用户反馈"按钮按不动"——其实是面板盖住了发送键），
        这样被挡的那一下会变成"收起面板"，不会再像没反应。 */
     document.addEventListener('pointerdown', function (e) {
       if (!hOpen || !hPanel) return;
       var t = e.target;
-      if (t && (hPanel.contains(t) || (hBtn && hBtn.contains(t)) || (pBtn && pBtn.contains(t)))) return;
+      if (t && (hPanel.contains(t) || (hBtn && hBtn.contains(t)))) return;
       toggleHelper();
     }, true);
     document.addEventListener('keydown', function (e) {
