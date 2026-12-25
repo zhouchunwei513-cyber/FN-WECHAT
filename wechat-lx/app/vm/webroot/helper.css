@@ -101,19 +101,17 @@
 .wxh-btn-primary:hover { filter: brightness(1.08); }
 
 /* ---------- 2. 微信助手按钮 + 侧滑面板 ---------- */
-/* v5.11.0：悬浮球改版 —— 矢量图标 + 深蓝渐变 + 玻璃高光 + 内描边（替换原来的 emoji 球） */
+/* v5.10.10：悬浮球扁平化但保持醒目 —— 纯色圆 + 柔和彩色投影 + 白色实心气泡（无渐变/玻璃高光） */
 .wxh-fab {
   position: fixed;
   right: 16px;
   bottom: 16px;
   /* v5.4.2：抬到面板之上，面板开着也能点球收起 */
   z-index: 2147483006;
-  width: 46px;
-  height: 46px;
+  width: 48px;
+  height: 48px;
   border-radius: 50%;
-  background:
-    radial-gradient(120% 95% at 30% 0%, rgba(255, 255, 255, .42) 0%, rgba(255, 255, 255, 0) 52%),
-    linear-gradient(150deg, #1e3a8a 0%, #2563eb 46%, #0ea5e9 100%);
+  background: #1677ff;
   color: #fff;
   display: flex;
   align-items: center;
@@ -121,31 +119,13 @@
   cursor: pointer;
   user-select: none;
   touch-action: none;
-  border: 1px solid rgba(255, 255, 255, .22);
-  box-shadow:
-    0 10px 22px rgba(29, 78, 216, .38),
-    0 2px 5px rgba(2, 6, 23, .3),
-    inset 0 1px 1px rgba(255, 255, 255, .55),
-    inset 0 -4px 8px rgba(2, 6, 23, .22);
-  transition: transform .16s ease, box-shadow .16s ease, filter .16s ease;
+  box-shadow: 0 4px 14px rgba(22, 119, 255, .45), 0 1px 3px rgba(15, 23, 42, .25);
+  transition: background-color .14s ease, transform .12s ease, box-shadow .14s ease;
 }
-.wxh-fab svg { display: block; width: 23px; height: 23px; pointer-events: none; filter: drop-shadow(0 1px 1px rgba(2, 6, 23, .3)); }
-.wxh-fab:hover {
-  filter: brightness(1.06);
-  transform: translateY(-1px);
-  box-shadow:
-    0 13px 26px rgba(29, 78, 216, .46),
-    0 3px 7px rgba(2, 6, 23, .32),
-    inset 0 1px 1px rgba(255, 255, 255, .6),
-    inset 0 -4px 8px rgba(2, 6, 23, .22);
-}
-.wxh-fab:active { transform: scale(.95); }
-.wxh-fab-dragging {
-  cursor: grabbing;
-  filter: brightness(1.1);
-  transform: none;
-  box-shadow: 0 14px 30px rgba(0, 0, 0, .55);
-}
+.wxh-fab svg { display: block; width: 26px; height: 26px; pointer-events: none; }
+.wxh-fab:hover { background: #0b5fd6; box-shadow: 0 6px 18px rgba(22, 119, 255, .55), 0 1px 3px rgba(15, 23, 42, .28); }
+.wxh-fab:active { transform: scale(.94); }
+.wxh-fab-dragging { cursor: grabbing; background: #0b5fd6; transform: none; box-shadow: 0 8px 20px rgba(22, 119, 255, .5); }
 
 .wxh-panel {
   position: fixed;

@@ -964,7 +964,7 @@
   // ---------- 悬浮球拖拽 + 位置记忆（用户 m16833：悬浮球压住发送按钮） ----------
   var FAB_KEY = 'wxh-fab-pos';
   function fabClamp(x, y) {
-    var w = 46, h = 46;
+    var w = 48, h = 48;
     var maxX = Math.max(4, window.innerWidth - w - 4);
     var maxY = Math.max(4, window.innerHeight - h - 4);
     return { x: Math.min(Math.max(4, x), maxX), y: Math.min(Math.max(4, y), maxY) };
@@ -978,7 +978,7 @@
   }
   function fabDefault(ratio) {
     // 默认放在右侧偏上，避开右下角「发送」按钮区
-    return fabClamp(window.innerWidth - 46 - 14, Math.round(window.innerHeight * (ratio == null ? 0.38 : ratio)));
+    return fabClamp(window.innerWidth - 48 - 14, Math.round(window.innerHeight * (ratio == null ? 0.38 : ratio)));
   }
   function fabLoad(key, ratio) {
     var p = null;
@@ -1040,14 +1040,14 @@
   function buildHelper() {
     if (hPanel) return;
 
-    // v5.11.0：悬浮球换成矢量图标 + 玻璃高光（原来的 emoji 💬 太丑）
+    // v5.10.10：悬浮球扁平化但醒目 —— 白色实心对话气泡 + 蓝色三点
     hBtn = el('div', '', '');
     hBtn.className = 'wxh-fab';
     hBtn.title = '微信助手';
     hBtn.setAttribute('aria-label', '微信助手');
     hBtn.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true">' +
-      '<path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z" fill="rgba(255,255,255,.2)" stroke="#fff" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>' +
-      '<circle cx="8.6" cy="11.3" r="1.05" fill="#fff"/><circle cx="12" cy="11.3" r="1.05" fill="#fff"/><circle cx="15.4" cy="11.3" r="1.05" fill="#fff"/></svg>';
+      '<path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z" fill="#fff"/>' +
+      '<circle cx="8.6" cy="11.3" r="1.15" fill="#1677ff"/><circle cx="12" cy="11.3" r="1.15" fill="#1677ff"/><circle cx="15.4" cy="11.3" r="1.15" fill="#1677ff"/></svg>';
     // 拖拽由 fabWireDrag 处理：拖动=移动，单击=开合面板
 
     hPanel = el('div', '', '');
