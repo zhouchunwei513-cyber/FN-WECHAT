@@ -1,3 +1,13 @@
+## v5.12.5（2026-12-25）
+
+- **运行日志「要记录所有的操作」+ 没点退出却老弹「是否退出微信」取证**（用户 19:28）
+  - 侧车 HTTP 全量落「操作日志」（`_oplog_note`）：没列在 `OP_LABEL` 的请求也记一条（`GET /api/xxx`，含耗时/状态）；页面轮询的接口（`/api/pick` `/api/oplog` `/health` 等）120s 内同名只记一条（`轮询 /api/pick`），不把操作记录淹掉。
+  - 新增 `winwatch_loop()` 后台线程（2s 一轮 diff pelorus 窗口表）：`窗口打开 / 窗口关闭 / 窗口聚焦 / 窗口状态（模态/最小化/最大化）/ 窗口标题 / 窗口位置` 全落 oplog 和导出运行日志。
+  - 微信一弹新窗 → `wx_dialog_probe()` 用 AT-SPI（新脚本 `/tmp/wx_atspi_dlg.py`，**不调 `look()`，免得作废 pelorus ref**）读框内文案+按钮 → oplog `微信弹框`；认出「退出微信 / 仍退出微信？/ 退出登录」确认框 → xdotool 点「取消/否/Cancel」，落 `自动取消退出弹框`（先把现场记下来，同时把框点掉）。
+  - 新增 `GET /api/winlock/log?lines=`：窗口盾日志 `/config/winlock.log` 尾部（宿主 `/vol3/@appdata/wechat/data/winlock.log`）。
+  - 客户端 5.4.65：`wechat:runlog-export` 新增 [7] winlock 日志、[8] 主进程 `wechat:*` IPC 调用时间线（所有 `wechat:*` IPC 包一层，记成功/失败/耗时/参数摘要，环形 400 条）。
+  - `manifest`：5.12.4 → 5.12.5。
+
 ## v5.12.4（2026-12-25）
 
 - **修：微信「设置 → 账号与存储 → 存储位置 → 更改」弹出的「选择文件夹」框被误当成「发送文件」的选文件框接管**（用户 19:26：点下去弹的是本机 Windows 资源管理器，而存储位置应在 NAS 上）。

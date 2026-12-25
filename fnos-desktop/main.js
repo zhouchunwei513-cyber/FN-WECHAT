@@ -18,6 +18,44 @@ const {
 } = require('electron');
 const path = require('path');
 const url = require('url');
+
+// v5.12.5（2026-12-25 用户「运行日志要记录所有的操作」）：所有 wechat:* IPC 调用落一条时间线（成功/失败/耗时/参数摘要）
+//   环形保留 400 条，导出运行日志 [8] 段输出；ipcMain.handle 包一层（记返回），ipcMain.on 包一层（只记调用）
+const __wxIpcLog = [];
+try {
+  const __wxIpcPush = function (ch, ok, ms, args, err) {
+    try {
+      __wxIpcLog.push({ t: new Date().toISOString(), ch: ch, ok: !!ok, ms: ms, a: JSON.stringify(args === undefined ? [] : args).slice(0, 160), err: (err || '').slice(0, 160) });
+      if (__wxIpcLog.length > 400) __wxIpcLog.shift();
+    } catch (_) {}
+  };
+  const __wxOrigHandle = ipcMain.handle.bind(ipcMain);
+  ipcMain.handle = function (ch, fn) {
+    if (typeof ch !== 'string' || ch.indexOf('wechat:') !== 0 || typeof fn !== 'function') return __wxOrigHandle(ch, fn);
+    return __wxOrigHandle(ch, async function (evt) {
+      const args = Array.prototype.slice.call(arguments, 1);
+      const t0 = Date.now();
+      try {
+        const r = await fn.apply(this, [evt].concat(args));
+        __wxIpcPush(ch, true, Date.now() - t0, args, '');
+        return r;
+      } catch (e) {
+        __wxIpcPush(ch, false, Date.now() - t0, args, String((e && e.message) || e));
+        throw e;
+      }
+    });
+  };
+  const __wxOrigOn = ipcMain.on.bind(ipcMain);
+  ipcMain.on = function (ch, fn) {
+    if (typeof ch !== 'string' || ch.indexOf('wechat:') !== 0 || typeof fn !== 'function') return __wxOrigOn(ch, fn);
+    return __wxOrigOn(ch, function (evt) {
+      const args = Array.prototype.slice.call(arguments, 1);
+      __wxIpcPush(ch, true, 0, args, '');
+      try { return fn.apply(this, [evt].concat(args)); }
+      catch (e) { __wxIpcPush(ch, false, 0, args, String((e && e.message) || e)); throw e; }
+    });
+  };
+} catch (_) {}
 let titlebarFrost = {
   setLogger: function () {}, setEnabled: function () {}, refresh: function () {},
   kick: function () {}, dispose: function () {}, isEnabled: function () { return false; }
@@ -15384,6 +15422,23 @@ try {
           L.push(lines.slice(-400).join('\n'));
         } else L.push('(没有找到客户端日志文件: ' + logPath + ')');
       } catch (e) { L.push('(读取客户端日志失败: ' + String((e && e.message) || e) + ')'); }
+      L.push('');
+      L.push('');
+      L.push('---- [7] 微信窗口盾（winlock）日志（NAS 端 /config/winlock.log，最近 300 行） ----');
+      try {
+        if (base) {
+          const r = await fetch(base + '/api/winlock/log?lines=300');
+          const j = await r.json();
+          L.push(String((j && j.lines) || '(空)'));
+        } else L.push('(无桥接：拿不到侧车地址)');
+      } catch (e) { L.push('(读取 winlock 日志失败: ' + String((e && e.message) || e) + ')'); }
+      L.push('');
+      L.push('---- [8] 客户端主进程 IPC 调用（wechat:*，最近 300 条，新的在后） ----');
+      try {
+        const ipcArr = __wxIpcLog.slice(-300);
+        L.push('累计 ' + __wxIpcLog.length + ' 条（环形保留 400）：');
+        for (const it of ipcArr) L.push(JSON.stringify(it));
+      } catch (e) { L.push('(读取 IPC 日志失败: ' + String((e && e.message) || e) + ')'); }
       L.push('');
       L.push('================ 结束 ================');
       const content = L.join('\n');

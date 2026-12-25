@@ -80,6 +80,24 @@ OP_LABEL = {
     ('POST', '/api/lanmode/exit'): '退出聊天记录同网模式',
 }
 
+# ---- v5.12.5（2026-12-25 用户）：运行日志「要记录所有的操作」 ----
+#   ① 侧车的所有 HTTP 请求都落一条 oplog（没列在 OP_LABEL 的记 `GET /api/xxx`）；
+#      页面在轮询的接口 POLL_GAP 秒内同名只记一条（`轮询 /api/pick`），免得把操作记录淹掉
+#   ② 后台窗口观察 winwatch_loop：微信窗口 打开/关闭/聚焦/标题/位置 变化全落 oplog
+#   ③ 微信一弹新窗：AT-SPI 读文案+按钮落 oplog（op='微信弹框'）；
+#      认出「退出微信 / 仍退出微信？/ 退出登录」确认框就自动点「取消」（用户 19:28：没点退出却老弹）
+POLL_PATHS = {
+    '/api/pick', '/api/oplog', '/api/bubbles', '/api/dlq', '/api/handoff', '/api/transfers',
+    '/api/lanmode/status', '/api/win', '/api/pickfile', '/api/sidecar/log', '/api/relay/usage',
+    '/api/relay/config', '/api/clip/state', '/api/clip/meta', '/api/clip/image', '/api/popup/status',
+    '/api/send/job', '/api/drop/job', '/health',
+    # 2026-12-25 20:07 实测：辅助客户端高频轮询（不加会淹掉操作记录）
+    '/api/shot/poll', '/api/clip/text', '/api/events',
+}
+POLL_GAP = 120.0
+POLL_LAST = {}
+POLL_LOCK = threading.Lock()
+
 
 def oplog(op, ok, arg='', msg='', ms=None):
     rec = {'ts': int(time.time()), 'time': time.strftime('%Y-%m-%d %H:%M:%S'),
@@ -459,6 +477,249 @@ def dismiss_wx_popup():
             return True
     log('wx popup still up: ' + str(wx_popup_ids()))
     return not wx_popup_ids()
+
+
+# ---------------- v5.12.5：窗口观察 + 微信弹框取证（用户 19:28「没点退出却老弹是否退出微信」） ----------------
+ATSPI_DLG_PY = r'''#!/usr/bin/env python3
+import os, json
+os.environ.setdefault('DISPLAY', ':20')
+out = {'ok': True, 'windows': []}
+try:
+    import gi
+    gi.require_version('Atspi', '2.0')
+    from gi.repository import Atspi
+    Atspi.init()
+    d = Atspi.get_desktop(0)
+
+    def ext(n):
+        try:
+            c = n.get_component()
+            if c is None:
+                return None
+            r = c.get_extents(Atspi.CoordType.SCREEN)
+            if r.width <= 0 or r.height <= 0:
+                return None
+            return [int(r.x), int(r.y), int(r.width), int(r.height)]
+        except Exception:
+            return None
+
+    def walk(node, depth, texts, btns):
+        if depth > 22:
+            return
+        try:
+            role = node.get_role_name() or ''
+            name = (node.get_name() or '').strip()
+        except Exception:
+            return
+        if name:
+            if role.endswith('button'):
+                e = ext(node)
+                if e and len(btns) < 12:
+                    btns.append({'name': name[:60], 'rect': e})
+            elif role in ('label', 'text', 'paragraph', 'heading', 'static', 'alert', 'dialog'):
+                if len(texts) < 24 and name not in texts:
+                    texts.append(name[:200])
+        try:
+            n = node.get_child_count()
+        except Exception:
+            n = 0
+        for i in range(min(n, 200)):
+            try:
+                ch = node.get_child_at_index(i)
+            except Exception:
+                continue
+            if ch is not None:
+                walk(ch, depth + 1, texts, btns)
+
+    for i in range(d.get_child_count()):
+        app = d.get_child_at_index(i)
+        if app is None:
+            continue
+        try:
+            an = app.get_name() or ''
+        except Exception:
+            an = ''
+        if 'wechat' not in an.lower():
+            continue
+        for j in range(app.get_child_count()):
+            w = app.get_child_at_index(j)
+            if w is None:
+                continue
+            try:
+                wr = w.get_role_name() or ''
+                wn = w.get_name() or ''
+            except Exception:
+                continue
+            if wr not in ('frame', 'dialog', 'alert', 'window', 'file chooser'):
+                continue
+            texts = []
+            btns = []
+            walk(w, 0, texts, btns)
+            out['windows'].append({'name': wn[:120], 'role': wr, 'texts': texts, 'buttons': btns})
+except Exception as ex:
+    out = {'ok': False, 'err': repr(ex), 'windows': []}
+print(json.dumps(out, ensure_ascii=False))
+'''
+
+DLG_PROBE_LOCK = threading.Lock()
+EXIT_WORDS = (chr(36864) + chr(20986) + chr(24494) + chr(20449), '退出 WeChat', '退出WeChat',
+              chr(36864) + chr(20986) + chr(30331) + chr(24405))
+CANCEL_WORDS = (chr(21462) + chr(28040), chr(21542), 'Cancel', 'No', chr(19981) + chr(36864) + chr(20986),
+                chr(20851) + chr(38381))
+
+
+def atspi_dlg_digest():
+    want = hashlib.md5(ATSPI_DLG_PY.rstrip().encode('utf-8')).hexdigest()
+    _rc, out, _e = sh('md5sum /tmp/wx_atspi_dlg.py 2>/dev/null', timeout=20)
+    if ((out or '').strip().split(' ') or [''])[0] == want:
+        return True
+    tmp = '/tmp/wx_atspi_dlg.tmp'
+    try:
+        with open(tmp, 'w') as f:
+            f.write(ATSPI_DLG_PY.rstrip())
+        subprocess.run(['docker', 'cp', tmp, CONTAINER + ':/tmp/wx_atspi_dlg.py'],
+                       capture_output=True, text=True, timeout=60)
+        log('winwatch: atspi dlg script installed')
+    except Exception as ex:
+        log('winwatch: atspi dlg install failed ' + repr(ex))
+    return False
+
+
+def atspi_dlg_dump():
+    atspi_dlg_digest()
+    cmd = ('export AT_SPI_BUS_ADDRESS="unix:path=$(ls /tmp/runtime-*/at-spi/bus_* 2>/dev/null | head -1 | sed s#^##)"; '
+           'python3 /tmp/wx_atspi_dlg.py 2>/dev/null')
+    rc, out, err = sh(cmd, timeout=40)
+    try:
+        return json.loads((out or '').strip().splitlines()[-1])
+    except Exception:
+        return {'ok': False, 'err': 'rc=%s %s' % (rc, (err or '')[:120]), 'windows': []}
+
+
+def wx_dialog_probe(w):
+    """v5.12.5：微信一弹新窗 → AT-SPI 读文案+按钮落 oplog（op='微信弹框'）；
+    认出「退出微信 / 仍退出微信？/ 退出登录」确认框就点掉「取消」。绝不调 look()（会作废 pelorus ref）。"""
+    if not DLG_PROBE_LOCK.acquire(blocking=False):
+        return
+    try:
+        title = str(w.get('title') or '')
+        time.sleep(1.0)
+        j = atspi_dlg_dump()
+        if not j.get('ok'):
+            oplog('微信弹框', False, arg=title, msg='AT-SPI 读取失败: ' + str(j.get('err'))[:180])
+            return
+        cands = j.get('windows') or []
+        hit = None
+        for d in cands:
+            if (d.get('name') or '') == title:
+                hit = d
+                break
+        if hit is None:
+            for d in cands:
+                if (d.get('name') or '') not in ('微信', 'WeChat', '设置'):
+                    hit = d
+                    break
+        # 退出确认框也可能就叫「微信」/在主窗里弹 → 直接按文案 + 取消按钮找它
+        exit_win = None
+        for d in cands:
+            b0 = ' '.join([str(b.get('name') or '') for b in (d.get('buttons') or [])])
+            blob0 = (d.get('name') or '') + ' ' + ' '.join(d.get('texts') or []) + ' ' + b0
+            has_cancel = any(str(b.get('name') or '').strip() in CANCEL_WORDS for b in (d.get('buttons') or []))
+            if has_cancel and any(k in blob0 for k in EXIT_WORDS):
+                exit_win = d
+                break
+        if exit_win is not None:
+            hit = exit_win
+        if hit is None:
+            return
+        texts = hit.get('texts') or []
+        btns = hit.get('buttons') or []
+        bnames = ' / '.join([str(b.get('name') or '') for b in btns])
+        tstr = ' | '.join(texts)
+        oplog('微信弹框', True, arg=(hit.get('name') or title),
+              msg=(tstr + (' || 按钮: ' + bnames if bnames else ''))[:290])
+        if exit_win is not None:
+            cb = None
+            for b in btns:
+                if str(b.get('name') or '').strip() in CANCEL_WORDS:
+                    cb = b
+                    break
+            r = cb.get('rect') or [0, 0, 0, 0]
+            cx, cy = int(r[0] + r[2] / 2), int(r[1] + r[3] / 2)
+            sh('xdotool mousemove %d %d; sleep 0.15; xdotool click 1' % (cx, cy), timeout=20)
+            time.sleep(0.5)
+            oplog('自动取消退出弹框', True, arg=title,
+                  msg='点「%s」@%d,%d；框内文案: %s' % (cb.get('name'), cx, cy, tstr[:160]))
+    except Exception as ex:
+        log('winwatch probe failed: ' + repr(ex))
+    finally:
+        try:
+            DLG_PROBE_LOCK.release()
+        except Exception:
+            pass
+
+
+WW_SEEN = {'map': {}, 'ready': False, 'ticks': 0, 'last_err': ''}
+WW_SKIP_TITLES = ('微信', 'WeChat', '设置')
+
+
+def _ww_desc(w):
+    r = w.get('rect') or [0, 0, 0, 0]
+    return ('#%s「%s」app=%s modal=%s focused=%s min=%s %dx%d@%d,%d' % (
+        w.get('id'), w.get('title') or '', w.get('app_id') or '', bool(w.get('modal')),
+        bool(w.get('focused')), bool(w.get('minimized')),
+        int(r[2] or 0), int(r[3] or 0), int(r[0] or 0), int(r[1] or 0)))
+
+
+def winwatch_tick():
+    """v5.12.5：窗口观察单轮（winwatch_loop 每 2s 调；单拆出来好测）。"""
+    try:
+        wins = pelorus_windows()
+        if not wins:
+            return
+        cur = {}
+        for w in wins:
+            if w.get('id') is None:
+                continue
+            cur[str(w.get('id'))] = w
+        old = WW_SEEN['map']
+        WW_SEEN['map'] = cur
+        WW_SEEN['ticks'] += 1
+        if not WW_SEEN['ready']:
+            WW_SEEN['ready'] = True
+            return
+        for k, w in cur.items():
+            t = str(w.get('title') or '')
+            if k not in old:
+                oplog('窗口打开', True, arg=t, msg=_ww_desc(w))
+                dup = sum(1 for x in cur.values() if str(x.get('title') or '') == t) > 1
+                if (w.get('app_id') or '').lower() == 'wechat' and (t not in WW_SKIP_TITLES or dup):
+                    threading.Thread(target=wx_dialog_probe, args=(w,), daemon=True).start()
+                continue
+            pw = old[k]
+            if bool(w.get('focused')) and not bool(pw.get('focused')):
+                oplog('窗口聚焦', True, arg=t, msg=_ww_desc(w))
+            if (bool(w.get('modal')) != bool(pw.get('modal'))) or \
+                    (bool(w.get('minimized')) != bool(pw.get('minimized'))) or \
+                    (bool(w.get('maximized')) != bool(pw.get('maximized'))):
+                oplog('窗口状态', True, arg=t, msg=_ww_desc(w))
+            if t != str(pw.get('title') or ''):
+                oplog('窗口标题', True, arg=t, msg='旧「%s」→ %s' % (pw.get('title') or '', _ww_desc(w)))
+            if (w.get('rect') or []) != (pw.get('rect') or []):
+                oplog('窗口位置', True, arg=t, msg=_ww_desc(w))
+        for k, pw in old.items():
+            if k not in cur:
+                oplog('窗口关闭', True, arg=str(pw.get('title') or ''), msg=_ww_desc(pw))
+    except Exception as ex:
+        WW_SEEN['last_err'] = repr(ex)[:160]
+        log('winwatch: ' + repr(ex))
+
+
+def winwatch_loop():
+    """v5.12.5：窗口观察线程（2s 一轮，diff pelorus 窗口表）→ 变化写 oplog（「操作日志」页 + 导出运行日志都看得到）。"""
+    while True:
+        time.sleep(2.0)
+        winwatch_tick()
 
 
 # ---------------- v5.4.7：远端「另存为…」接管 ----------------
@@ -3186,10 +3447,21 @@ class H(BaseHTTPRequestHandler):
         return
 
     def _oplog_note(self, code, obj):
-        """v5.10.3：把一次 HTTP 操作记进 oplog（只记 OP_LABEL 里列出的真操作，轮询接口不记）。"""
-        lab = OP_LABEL.get((self.command, self.path.split("?")[0]))
+        """v5.10.3：把一次 HTTP 操作记进 oplog（OP_LABEL 里列出的真操作，带中文名）；
+        v5.12.5（用户）：所有请求都记 —— 没列出的记 `GET /api/xxx`，页面轮询的接口 POLL_GAP 内同名只记一条。"""
+        path = self.path.split("?")[0]
+        lab = OP_LABEL.get((self.command, path))
         if not lab:
-            return
+            if self.command in ("GET", "HEAD") and path in POLL_PATHS:
+                now = time.time()
+                with POLL_LOCK:
+                    last = POLL_LAST.get(path) or 0.0
+                    if now - last < POLL_GAP:
+                        return
+                    POLL_LAST[path] = now
+                lab = "轮询 " + path
+            else:
+                lab = self.command + " " + path
         ok = code < 400
         arg = ''
         msg = ''
@@ -3204,7 +3476,9 @@ class H(BaseHTTPRequestHandler):
                 msg = str(obj.get('reason') or obj.get('error') or obj.get('msg') or '')
         q = self.path.split("?", 1)[1] if "?" in self.path else ""
         if not arg and q:
-            arg = qs_get(q, 'name') or ''
+            arg = qs_get(q, 'name') or q[:140]
+        if not msg and code >= 400:
+            msg = 'HTTP ' + str(code)
         try:
             ms = int((time.time() - getattr(self, '_t0', time.time())) * 1000)
         except Exception:
@@ -3274,6 +3548,22 @@ class H(BaseHTTPRequestHandler):
                     lim = 200
                 only = str(qs_get(q, "only_fail") or "") in ("1", "true", "yes")
                 self._send(200, {"ok": True, "items": oplog_read(lim, only)})
+            elif p == "/api/winlock/log":
+                # v5.12.5：窗口盾（winlock）日志尾部 —— 吞掉的点击/取消最小化 等（导出运行日志用）
+                try:
+                    n = int(qs_get(q, "lines") or 300)
+                except Exception:
+                    n = 300
+                n = max(1, min(4000, n))
+                txt = ''
+                for fp in (os.path.join(DATA, 'winlock.log'), '/config/winlock.log'):
+                    try:
+                        with open(fp, 'r', encoding='utf-8', errors='replace') as f:
+                            txt = ''.join(f.readlines()[-n:])
+                        break
+                    except Exception:
+                        continue
+                self._send(200, {"ok": True, "lines": txt})
             elif p == "/api/sidecar/log":
                 # v5.11：侧车服务日志尾部（客户端「导出运行日志」用；只读，不记 oplog）
                 try:
@@ -3838,6 +4128,7 @@ def main():
     threading.Thread(target=bubbles_bg, daemon=True).start()
     threading.Thread(target=sweep_loop, daemon=True).start()
     threading.Thread(target=lanmode_watch, daemon=True).start()
+    threading.Thread(target=winwatch_loop, daemon=True).start()
     srv = ThreadingHTTPServer(("0.0.0.0", PORT), H)
     srv.daemon_threads = True
     srv.serve_forever()
