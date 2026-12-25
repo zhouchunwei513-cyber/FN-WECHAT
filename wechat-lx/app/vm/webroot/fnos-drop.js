@@ -1569,7 +1569,7 @@
     clStat.textContent = act === 'enter' ? '正在进入同网模式（给容器接 LAN 网卡）…' : '正在退出同网模式…';
     apiPost('/api/lanmode/' + act).then(function (r) {
       lanmodeRender(r);
-      if (r && r.ok) toast(act === 'enter' ? '已进入同网模式：手机连家里 WiFi 后去微信导出/导入' : '已退出同网模式');
+      if (r && r.ok) toast(act === 'enter' ? '已进入同网模式：手机连家里 WiFi 后去微信导出/导入' : ('已退出同网模式' + (r.importClosed ? '（并结束了微信里挂着的「导入聊天记录」窗口）' : '')));
       else toast('操作失败：' + ((r && r.reason) || '未知'));
     }).catch(function (e) {
       clStat.textContent = '操作失败：' + String((e && e.message) || e);

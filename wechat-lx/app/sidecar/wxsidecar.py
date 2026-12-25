@@ -3091,6 +3091,37 @@ def lanmode_enter():
         return st
 
 
+def close_import_windows():
+    """v5.12.3（用户 19:12）：退出同网模式时，顺手「结束」微信里还挂着的「加载聊天记录」导入窗口。
+    不然微信一直以为在「正在导入聊天记录」，去设置里改别的选项会弹「正在导入聊天记录，暂无法更改」。"""
+    n = 0
+    for w in pelorus_windows():
+        t = w.get('title') or ''
+        if ('加载聊天记录' not in t) and ('导入聊天记录' not in t):
+            continue
+        wid = w.get('id')
+        txt = look(wid)
+        ref = None
+        for ln in (txt or '').splitlines():
+            if 'button' in ln and ('结束' in ln):
+                mm = re.search(r'\[(e\d+)\]', ln)
+                if mm:
+                    ref = mm.group(1)
+                    break
+        if ref and pelorus_click_ref(ref):
+            n += 1
+            time.sleep(0.6)
+            log('lanmode: closed import window #' + str(wid) + ' via ' + ref)
+        else:
+            try:
+                api_post('/api/pelorus/tool', {'name': 'window', 'arguments': {'window': wid, 'action': 'close'}}, timeout=20)
+                n += 1
+                log('lanmode: closed import window #' + str(wid) + ' via window close')
+            except Exception as ex:
+                log('lanmode: close import window #' + str(wid) + ' failed: ' + repr(ex))
+    return n
+
+
 def lanmode_exit():
     with LANMODE_LOCK:
         rc, out, err = _hr(['docker', 'network', 'disconnect', '-f', LANNET, CONTAINER])
@@ -3103,6 +3134,11 @@ def lanmode_exit():
         log('lanmode: exit rc=' + str(rc) + ' ' + ((err or out) or '')[:120])
         st = lanmode_status()
         st['ok'] = True
+        try:
+            st['importClosed'] = close_import_windows()
+        except Exception as ex:
+            st['importClosed'] = 0
+            log('lanmode: close_import_windows: ' + repr(ex))
         return st
 
 
