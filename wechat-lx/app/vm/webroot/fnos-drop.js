@@ -1298,88 +1298,16 @@
     setWrap.appendChild(nLabel);
     setWrap.appendChild(nRow);
 
-    // ---- v5.7（小欧 / AC-32~34 / FR-E1~E3）：QQ 截图 / 录屏入口 + 微信内截图不可用说明 ----
-    var qLabel = el('div', '', '截图 / 录屏（QQ 承接）');
+    // ---- v5.12.1（2026-12-25 用户）：去掉「QQ 截图 / QQ 录屏」按钮（页内调不起来）及其下方「送入微信」按钮 ——
+    // 用户直接用 QQ 的快捷键（截图 Ctrl+Alt+A）→ 回来点「粘贴（自动识别）」；录屏 mp4 直接拖进微信窗口。
+    var qLabel = el('div', '', '截图 / 录屏（用 QQ 快捷键）');
     qLabel.className = 'wxh-label';
-    var qNote = el('div', '', '说明：微信自带截图（Alt+A）跑在 NAS 容器里，截的是容器画面，' +
-      '截不到你电脑的屏幕——这不是坏了。请用下面的 QQ 截图 / QQ 录屏：截完后点「送入微信」即可；' +
-      '录屏是磁盘上的 mp4 文件，用「📼 录屏文件送入微信」选中即送（本提示在按 Alt+A 时也会弹出）。');
+    var qNote = el('div', '', '微信自带截图（Alt+A）跑在 NAS 容器里，截的是容器画面，截不到你电脑的屏幕——这不是坏了。' +
+      '要截电脑屏幕：直接用 QQ 的快捷键（截图默认 Ctrl+Alt+A，录屏在 QQ 设置里看），截完图回到这里点「粘贴（自动识别）」送进微信输入框；' +
+      'QQ 录屏的 mp4 文件直接拖进微信窗口即可。');
     qNote.className = 'wxh-empty wxh-empty-hint';
-    var qRow = el('div', '', '');
-    qRow.className = 'wxh-row';
-    qRow.style.flexWrap = 'wrap';
-    function qqTool(op, label) {
-      var api = wxApi();
-      if (!api || typeof api.qqTool !== 'function') {
-        toast(label + '：需要新版飞牛客户端；可手动按 QQ 截图热键（默认 Ctrl+Alt+A）');
-        return;
-      }
-      try {
-        Promise.resolve(api.qqTool({ op: op })).then(function (r) {
-          if (r && r.ok) {
-            // v5.8（小欧 / D7）：优先显示状态机转换后的热键（hotkeyText），不再出现 CtrlShift+AltShift+A 这类错文案
-            toast(label + '已唤起（' + (r.hotkeyText || r.hotkey || '') + '）：' + (r.hint || '在 QQ 里截完/录完后回来点「送入微信」'));
-          } else {
-            var why = String((r && (r.reason || r.err)) || '未知原因');
-            progFail({ id: 'qq', title: label, stage: '唤起失败', msg: why + (r && r.hint ? (' → ' + r.hint) : ''), ttl: 12000 });
-          }
-        }).catch(function () { toast(label + '唤起失败：客户端无响应'); });
-      } catch (_) { toast(label + '唤起失败'); }
-    }
-    var bQqShot = el('button', '', '📷 QQ 截图');
-    bQqShot.className = 'wxh-btn';
-    bQqShot.addEventListener('click', function () { qqTool('shot', 'QQ 截图'); });
-    var bQqRec = el('button', '', '🎬 QQ 录屏');
-    bQqRec.className = 'wxh-btn';
-    bQqRec.addEventListener('click', function () { qqTool('rec', 'QQ 录屏'); });
-    // ---- v5.8（小欧 / D2 / AC-33）：QQ 录屏产物是磁盘上的 mp4，不进剪贴板 —— 补「录屏文件送入微信」入口：
-    // 选文件 → handlePick 同一上传/送入链路（/api/upload → /api/send，进微信输入框后按回车发送）。
-    // 录屏保存位置：QQ 设置 → 录屏 / 「文档\\QQ_Records」，选中 mp4 即可，不必再手动找微信拖拽。
-    // 文件框「用时创建、用完销毁」：不常驻 DOM，避免与「微信发文件」弹出的本机文件框互相干扰。
-    var bRecSend = el('button', '', '📼 录屏文件送入微信');
-    bRecSend.className = 'wxh-btn wxh-btn-primary';
-    bRecSend.addEventListener('click', function () {
-      var recPin = el('input', 'display:none', '');
-      recPin.type = 'file';
-      recPin.multiple = true;
-      recPin.accept = 'video/*,.mp4,.mkv,.mov,.avi,.flv,.webm';
-      var dropPin = function () { try { recPin.remove(); } catch (_) {} };
-      recPin.addEventListener('change', function () {
-        var fs2 = Array.prototype.slice.call(recPin.files || []);
-        dropPin();
-        if (!fs2.length) return;
-        toast('正在把 ' + fs2.length + ' 个录屏文件送入微信…（进输入框后按回车发送）');
-        handlePick(fs2);
-      });
-      try { recPin.addEventListener('cancel', dropPin); } catch (_) {}
-      document.body.appendChild(recPin);
-      try {
-        recPin.click();
-      } catch (_) {
-        dropPin();
-        toast('无法打开文件框：可直接把录屏 mp4 拖进微信窗送入');
-      }
-    });
-    var bShotSend = el('button', '', '🖼 截图送入微信');
-    bShotSend.className = 'wxh-btn wxh-btn-primary';
-    bShotSend.addEventListener('click', function () {
-      toast('正在把剪贴板里的截图送入微信…（截完图 QQ 已把图放到剪贴板）');
-      retryPaste();
-    });
-    var bOcrSend = el('button', '', '✏️ 提取文字送入微信');
-    bOcrSend.className = 'wxh-btn wxh-btn-primary';
-    bOcrSend.addEventListener('click', function () {
-      toast('正在把剪贴板里的文字送入微信…（QQ 截图工具栏「提取文字」→ 复制后再点这里）');
-      retryPaste();
-    });
-    qRow.appendChild(bQqShot);
-    qRow.appendChild(bQqRec);
-    qRow.appendChild(bRecSend);
-    qRow.appendChild(bShotSend);
-    qRow.appendChild(bOcrSend);
     setWrap.appendChild(qLabel);
     setWrap.appendChild(qNote);
-    setWrap.appendChild(qRow);
 
     var sHint = el('div', '', 'NAS 端与本机端是两个独立目录：NAS 端供容器内中转，本机端保存微信收到的文件，都可自定义。');
     sHint.className = 'wxh-empty wxh-empty-hint';
@@ -2111,7 +2039,7 @@
   // ==================== 初始化 ====================
   function boot() {
     // v5.8（小欧 / D15 / AC-34）：在微信窗按 Alt+A 即时提示——微信自带截图跑在 NAS 容器里，
-    // 截的是容器画面不是你电脑屏幕；替代入口是 QQ 截图（面板「中转设置」→ 📷）。只提示、不拦截按键，60s 节流。
+    // 截的是容器画面不是你电脑屏幕；替代入口是 QQ 快捷键截图（默认 Ctrl+Alt+A）后回来点「粘贴（自动识别）」。只提示、不拦截按键，60s 节流。
     var altATipTs = 0;
     window.addEventListener('keydown', function (e) {
       try {
@@ -2122,7 +2050,7 @@
         altATipTs = now;
         progDone({ id: 'altatip', title: '截图提示',
           stage: 'Alt+A 是容器里微信的截图，截不到你的电脑屏幕',
-          msg: '这不是坏了。要截电脑屏幕：打开助手面板 →「中转设置」→ 📷 QQ 截图，截完点「截图送入微信」',
+          msg: '这不是坏了。要截电脑屏幕：用 QQ 的截图快捷键（默认 Ctrl+Alt+A）截，截完回来点「粘贴（自动识别）」送进微信；录屏的 mp4 直接拖进微信窗口',
           ttl: 9000 });
       } catch (_) {}
     }, true);
