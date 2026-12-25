@@ -2914,6 +2914,20 @@ class H(BaseHTTPRequestHandler):
                     lim = 200
                 only = str(qs_get(q, "only_fail") or "") in ("1", "true", "yes")
                 self._send(200, {"ok": True, "items": oplog_read(lim, only)})
+            elif p == "/api/sidecar/log":
+                # v5.11：侧车服务日志尾部（客户端「导出运行日志」用；只读，不记 oplog）
+                try:
+                    n = int(qs_get(q, "lines") or 300)
+                except Exception:
+                    n = 300
+                n = max(1, min(2000, n))
+                txt = ''
+                try:
+                    with open(LOGF, 'r', encoding='utf-8', errors='replace') as f:
+                        txt = ''.join(f.readlines()[-n:])
+                except Exception:
+                    txt = ''
+                self._send(200, {"ok": True, "lines": txt})
             elif p == "/api/popup/status":
                 self._send(200, {'ok': True, 'stats': SWEEP_STATS, 'seen': list(SWEEP_SEEN.keys()), 'probe': sweep_once()})
             elif p == "/api/bubbles":

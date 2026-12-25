@@ -234,6 +234,7 @@
   function progShow(o) {
     o = o || {};
     var id = o.id || ('wx' + (++cardSeq));
+    try { __rlPush('prog', { id: String(id), title: String(o.title || ''), stage: String(o.stage || ''), msg: String(o.msg || ''), pct: (o.pct == null ? null : o.pct) }); } catch (_) {}
     var c = progGet(id);
     if (o.title != null) c.title.textContent = o.title;
     if (o.stage != null) c.stage.textContent = o.stage;
@@ -1379,7 +1380,7 @@
     var opWrap = el('div', '', '');
     opWrap.id = 'wxh-tab-oplog';
     opWrap.style.display = 'none';
-    var opLabel = el('div', '', '所有在微信上做的操作（发送 / 收到的文件 / 粘贴 / 另存为 / 拖出…），带成功 / 失败判定');
+    var opLabel = el('div', '', '所有在微信上做的操作（发送 / 收到的文件 / 粘贴 / 另存为 / 拖出…），带成功 / 失败判定；点「⬇ 导出运行日志」把显示/DPI/指针映射/操作日志打成 txt，发给开发者排查「点击错位」等问题');
     opLabel.className = 'wxh-label';
     opBox = el('div', '', '');
     opBox.className = 'wxh-list';
@@ -1388,9 +1389,26 @@
     var opRefresh = el('button', '', '⟳ 刷新日志');
     opRefresh.className = 'wxh-btn';
     opRefresh.addEventListener('click', function () { loadOplog(); toast('已刷新操作日志'); });
+    // v5.11：导出运行日志（页面显示/DPI/指针映射记录 + 客户端日志 + 侧车操作日志 + 侧车日志，一个 txt）
+    var opExport = el('button', '', '⬇ 导出运行日志');
+    opExport.className = 'wxh-btn';
+    opExport.addEventListener('click', function () {
+      try {
+        if (!window.fnosWechat || typeof window.fnosWechat.exportRunLog !== 'function') { toast('当前页面无法导出（缺客户端桥，请在飞牛客户端里用）'); return; }
+        if (opExport.disabled) return;
+        opExport.disabled = true;
+        Promise.resolve(window.fnosWechat.exportRunLog()).then(function (r) {
+          opExport.disabled = false;
+          if (r && r.ok) toast('运行日志已导出：' + (r.path || ''));
+          else if (r && r.canceled) toast('已取消导出');
+          else toast('导出失败：' + ((r && (r.err || r.reason)) || '未知原因'));
+        }).catch(function (e) { opExport.disabled = false; toast('导出失败：' + String((e && e.message) || e)); });
+      } catch (e) { opExport.disabled = false; toast('导出失败：' + String((e && e.message) || e)); }
+    });
     var opRow = el('div', '', '');
     opRow.className = 'wxh-row';
     opRow.appendChild(opRefresh);
+    opRow.appendChild(opExport);
     opWrap.appendChild(opLabel);
     opWrap.appendChild(opBox);
     opWrap.appendChild(opEmpty);
@@ -2137,6 +2155,7 @@
       wi._windowMath();
       __wxSyncN++;
       if (__wxSyncN <= 6) { try { console.log('[wxh] input map resync #' + __wxSyncN + ' (' + why + ')'); } catch (_) {} __wxDiagSend('sync-' + why); }
+      __rlPush('in-sync', { why: String(why || ''), n: __wxSyncN });
       return true;
     } catch (_) { return false; }
   }
@@ -2180,12 +2199,22 @@
       if (window.manual_resolution) return false;
       var r = vc.getBoundingClientRect();
       if (r.width < 80 || r.height < 80) return false;
-      var cw = r.width - (r.width % 2), ch = r.height - (r.height % 2);
+      // v5.11：流缓冲是「物理像素」= 容器 CSS 尺寸 × 密度（Selkies 的 _inputDpr：DPR / _streamDensity），
+      //   旧实现拿 buffer 直接比 CSS 尺寸 → 缩放≠100% 的屏（DPR=2 等）永远判不一致、12 次后放弃。
+      var den = 1;
+      try {
+        var wi0 = window.webrtcInput;
+        den = (wi0 && typeof wi0._inputDpr === 'function') ? (Number(wi0._inputDpr()) || 1) : (window.devicePixelRatio || 1);
+      } catch (_) { den = window.devicePixelRatio || 1; }
+      if (!(den > 0)) den = 1;
+      var cw = Math.round(r.width * den), ch = Math.round(r.height * den);
+      cw -= cw % 2; ch -= ch % 2;
       if (Math.abs(cv.width - cw) <= 2 && Math.abs(cv.height - ch) <= 2) return false;
       var now = Date.now();
       if (now - __wxResLast < 4000 || __wxResTries >= 12) return false;
       __wxResLast = now; __wxResTries++;
       try { console.log('[wxh] resync resolution buf=' + cv.width + 'x' + cv.height + ' box=' + cw + 'x' + ch + ' #' + __wxResTries + ' (' + why + ')'); } catch (_) {}
+      __rlPush('res-sync', { why: String(why || ''), buf: [cv.width, cv.height], want: [cw, ch], den: den, n: __wxResTries });
       __wxDiagSend('res-' + why);
       window.dispatchEvent(new Event('resize'));
       return true;
@@ -2196,6 +2225,122 @@
   setTimeout(function () { clearInterval(__resTimer); }, 900000);
   setTimeout(function () { __wxResSync('boot1'); }, 1500);
   setTimeout(function () { __wxResSync('boot2'); }, 5000);
+  /* ==================== v5.11：运行日志（显示 / DPI / 指针映射 / 分辨率 / 操作）——「导出运行日志」用 ====================
+     用户反馈「双屏：主屏点击正常，扩展屏点击错位」时，点助手面板里的「⬇ 导出运行日志」，
+     主进程会把这里的记录 + 客户端日志 + 侧车日志打成一个 txt。这里只在内存里存环形缓冲，不写盘。 */
+  var __RL = { boot: Date.now(), items: [], max: 400 };
+  var __RLC = { items: [], max: 200 };
+  function __rlPush(ev, d) {
+    try {
+      var o = { t: Date.now(), ev: String(ev || '') };
+      if (d) for (var k in d) { if (Object.prototype.hasOwnProperty.call(d, k)) o[k] = d[k]; }
+      __RL.items.push(o);
+      if (__RL.items.length > __RL.max) __RL.items.splice(0, __RL.items.length - __RL.max);
+    } catch (_) {}
+  }
+  window.__wxRunLogPush = __rlPush;
+  function __wxSnap() {
+    var o = { dpr: window.devicePixelRatio || 1, iw: window.innerWidth, ih: window.innerHeight,
+      ow: window.outerWidth, oh: window.outerHeight, wx: window.screenX, wy: window.screenY };
+    try { if (window.screen) { o.sw = screen.width; o.sh = screen.height; o.saw = screen.availWidth; o.sah = screen.availHeight; } } catch (_) {}
+    try {
+      var wi = window.webrtcInput;
+      if (wi) {
+        var m = wi.m;
+        if (m) o.m = [Math.round(m.mouseMultiX * 1000) / 1000, Math.round(m.mouseMultiY * 1000) / 1000, Math.round(m.mouseOffsetX), Math.round(m.mouseOffsetY), Math.round(m.elementClientX), Math.round(m.elementClientY), m.frameW, m.frameH];
+        o.den = wi._streamDensity;
+        o.cs = !!wi.useCssScaling;
+        if (typeof wi._inputDpr === 'function') { try { o.idpr = Math.round(wi._inputDpr() * 1000) / 1000; } catch (_) {} }
+      }
+      o.div = !!window.streamResolutionDiverged;
+      o.man = window.manual_resolution || window.manualResolution || null;
+      var vc = document.querySelector('.video-container'), cv = document.getElementById('videoCanvas'), vd = document.getElementById('stream');
+      o.vc = __wxRect(vc);
+      o.ov = __wxRect(document.getElementById('overlayInput'));
+      if (cv) o.cv = [cv.width, cv.height, cv.style.width, cv.style.height];
+      if (vd) o.vd = [vd.videoWidth, vd.videoHeight];
+    } catch (_) {}
+    return o;
+  }
+  window.__wxSnap = __wxSnap;
+  (function () {
+    try {
+      ['log', 'warn', 'error'].forEach(function (m) {
+        var orig = console[m];
+        if (typeof orig !== 'function' || orig.__wxRlWrapped) return;
+        var w = function () {
+          try {
+            var a = Array.prototype.slice.call(arguments, 0);
+            var s = a.map(function (x) { try { return (typeof x === 'string') ? x : JSON.stringify(x); } catch (_) { return String(x); } }).join(' ');
+            __RLC.items.push(new Date().toISOString().slice(11, 23) + ' [' + m + '] ' + String(s).slice(0, 400));
+            if (__RLC.items.length > __RLC.max) __RLC.items.shift();
+          } catch (_) {}
+          try { return orig.apply(console, arguments); } catch (_) {}
+        };
+        w.__wxRlWrapped = true;
+        console[m] = w;
+      });
+    } catch (_) {}
+    try {
+      window.addEventListener('error', function (e) {
+        __rlPush('js-err', { msg: String((e && e.message) || '').slice(0, 200), src: String((e && e.filename) || '').slice(-60), ln: (e && e.lineno) || 0 });
+      });
+    } catch (_) {}
+  })();
+  setTimeout(function () { __rlPush('boot', __wxSnap()); }, 1000);
+  var __rlResizeT = null;
+  window.addEventListener('resize', function () {
+    if (__rlResizeT) clearTimeout(__rlResizeT);
+    __rlResizeT = setTimeout(function () { __rlResizeT = null; __rlPush('resize', __wxSnap()); }, 300);
+  }, true);
+  var __rlMoveT = null;
+  window.addEventListener('move', function () {
+    if (__rlMoveT) clearTimeout(__rlMoveT);
+    __rlMoveT = setTimeout(function () { __rlMoveT = null; __rlPush('move', __wxSnap()); }, 400);
+  }, true);
+  document.addEventListener('visibilitychange', function () { __rlPush('vis', { hidden: !!document.hidden }); });
+  // 指针：记下 client 坐标 / 屏幕坐标 / 以及「我们算给远端的坐标」——错位差在哪一步一眼看出
+  var __rlPtrN = 0;
+  document.addEventListener('pointerdown', function (e) {
+    if (__rlPtrN++ > 150) return;
+    var o = { cx: Math.round(e.clientX), cy: Math.round(e.clientY), scx: Math.round(e.screenX || 0), scy: Math.round(e.screenY || 0), b: e.button || 0, dpr: window.devicePixelRatio || 1 };
+    try {
+      var wi = window.webrtcInput;
+      if (wi && typeof wi._clientToServerX === 'function') {
+        var r = (typeof wi._inputDpr === 'function') ? (Number(wi._inputDpr()) || 1) : 1;
+        o.rx = Math.round(wi._clientToServerX(e.clientX) * r);
+        o.ry = Math.round(wi._clientToServerY(e.clientY) * r);
+      }
+    } catch (_) {}
+    __rlPush('ptr', o);
+  }, true);
+  // DPR 变化（拖到另一块缩放不同的屏）→ 记快照 + 输入映射 / 分辨率立刻重新对账
+  var __rlDpr = window.devicePixelRatio || 1;
+  setInterval(function () {
+    var d = window.devicePixelRatio || 1;
+    if (d === __rlDpr) return;
+    __rlDpr = d;
+    __rlPush('dpr', __wxSnap());
+    try { __wxResTries = 0; __wxResLast = 0; } catch (_) {}
+    __wxSyncInput('dpr');
+    __wxResSync('dpr');
+  }, 500);
+  window.__wxRunLogDump = function () {
+    var L = [];
+    try {
+      L.push('页面启动: ' + new Date(__RL.boot).toISOString() + ' （已运行 ' + Math.round((Date.now() - __RL.boot) / 1000) + ' 秒）');
+      L.push('当前快照: ' + JSON.stringify(__wxSnap()));
+      L.push('事件 (' + __RL.items.length + ' 条):');
+      for (var i = 0; i < __RL.items.length; i++) {
+        var it = __RL.items[i], ts = '';
+        try { ts = new Date(it.t).toISOString().slice(11, 23); } catch (_) {}
+        L.push('  [' + ts + '] ' + JSON.stringify(it));
+      }
+      L.push('页面 console (' + __RLC.items.length + ' 条):');
+      for (var j = 0; j < __RLC.items.length; j++) L.push('  ' + __RLC.items[j]);
+    } catch (e) { L.push('[dump 出错] ' + e); }
+    return L.join('\n');
+  };
   /* ==================== v5.4.9：从远端微信「文件」气泡直接拖到本机 ==================== */
   function wxClientToRemote(cx, cy) {
     try {

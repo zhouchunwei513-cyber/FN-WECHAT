@@ -3226,6 +3226,16 @@ function __cornerRadius(v) {
 // 是否为「半圆角」形态（标题栏：上圆下直；窗口：上直下圆）
 function __cornerIsHalf(v) { return __cornerNorm(v).indexOf('half') === 0; }
 
+// v5.4.61：「窗口四角」与 titlebar-inject 同一套语义（round=四角圆；half=上直下圆），
+// 折算成窗口轮廓上/下圆角半径，供 CRD 专用窗等需要原生 setShape 的窗口使用。
+function __crdWinCorners(st) {
+  const n = __cornerNorm(st && st.winCorner);
+  if (n === 'square') return { top: 0, bottom: 0 };
+  const r = n.indexOf('small') >= 0 ? 10 : 20;
+  const half = n.indexOf('half') === 0;
+  return { top: half ? 0 : r, bottom: r };
+}
+
 function loadSettings() {
   if (cachedSettings) return cachedSettings;
   let raw = {};
@@ -7626,6 +7636,13 @@ function createSettingsWindow() {
     // 关闭设置页后重新注册快捷键
     registerGlobalShortcuts();
     try { refreshMpvLayer(); } catch (_) {}
+    // v5.4.61：关设置页（未保存的预览）→ CRD 专用窗恢复已保存的窗口四角
+    try {
+      if (__crdPreviewCorners) {
+        __crdPreviewCorners = null;
+        if (__crdDispatch && typeof __crdDispatch.refreshShape === 'function') __crdDispatch.refreshShape(__crdWinCorners(loadSettings() || {}));
+      }
+    } catch (_) {}
   });
   return settingsWindow;
 }
@@ -9886,7 +9903,92 @@ function __entryCacheHostFix(url) {
   } catch (_) { return String(url); }
 }
 
+// ===================== 谷歌 Mac 远程（CRD）：点击 FPK 应用的探测分流 =====================
+// 原有 createAppWindow 实现原样保留并改名为 __createAppWindowLegacy；同名 wrapper 只做一次分流：
+// 入口 URL 指向独立服务端口（如 FPK 的 http://<nas>:8123/）时，先 GET /api/launch（1500ms 超时），
+// launch_mode === 'electron_crd' → 打开 CRD 专用窗口（src/main/crd/crd-window.js）；
+// 其余（含探测失败 / 超时 / 404 / 非该模式）立即交回 __createAppWindowLegacy，其他 FPK 行为不变。
+let __crdDispatch = null;
+try {
+  __crdDispatch = require('./src/main/crd/crd-dispatch.js');
+} catch (e) {
+  try { fnosLog('warn', 'crd', 'crd.dispatch.require-failed', { err: String((e && e.message) || e).slice(0, 160) }); } catch (_) {}
+}
+
+// v5.4.61：CRD 专用窗的「预览中的窗口四角」——设置页点预览后立即生效；
+// 之后任何 relayout/move/resize/restore 都沿用预览值，不被已保存值冲回；
+// 保存时清空（落盘生效），关闭设置窗（未保存）时清空并恢复已保存值。
+let __crdPreviewCorners = null;
+
+function __crdDispatchContext(url, opts) {
+  return {
+    url,
+    opts,
+    openLegacy: () => __createAppWindowLegacy(url, opts),
+    log: (level, tag, evt, obj) => { try { fnosLog(level || 'info', tag || 'crd', evt || '', obj || {}); } catch (_) {} },
+    getMainWindow: () => { try { return mainWindow && !mainWindow.isDestroyed() ? mainWindow : null; } catch (_) { return null; } },
+    getCorners: () => {
+      try { return __crdPreviewCorners || __crdWinCorners(loadSettings() || {}); } catch (_) { return { top: 20, bottom: 20 }; }
+    },
+    resolveSyncUrl: (anchor) => {
+      try { const q = __appCenterUrlCache && __appCenterUrlCache.get ? __appCenterUrlCache.get(anchor) : ''; if (q) return String(q); } catch (_) {}
+      try { const e = __fpkLookupSync(anchor); if (e && e.url) return String(e.url); } catch (_) {}
+      try { const w = __windowTypeGetEntry(anchor); if (w && w.url) return String(w.url); } catch (_) {}
+      return '';
+    },
+    getNasHosts: () => {
+      const out = new Set(['localhost', '127.0.0.1', '::1']);
+      const push = (v) => {
+        try {
+          const s = String(v || '').trim();
+          if (!s) return;
+          const u = new URL(/^https?:/i.test(s) ? s : ('http://' + s));
+          const h = String(u.hostname || '').toLowerCase().replace(/^\[|\]$/g, '');
+          if (h) out.add(h);
+        } catch (_) {}
+      };
+      try { push(__liveOriginBase()); } catch (_) {}
+      try {
+        const st = loadSettings() || {};
+        push(st.origin);
+        for (const a of (Array.isArray(st.accounts) ? st.accounts : [])) push(a && (a.origin || a.href));
+        for (const h of (Array.isArray(st.history) ? st.history : [])) push(typeof h === 'string' ? h : (h && (h.origin || h.href || h.url)));
+      } catch (_) {}
+      try { push(__nasDirectHost()); } catch (_) {}
+      return Array.from(out);
+    },
+    getExcludedPorts: () => {
+      const ports = new Set();
+      const add = (v) => {
+        try {
+          const s = String(v || '').trim();
+          if (!s) return;
+          const u = new URL(/^https?:/i.test(s) ? s : ('http://' + s));
+          const p = u.port ? Number(u.port) : (u.protocol === 'https:' ? 443 : 80);
+          if (p > 0) ports.add(p);
+        } catch (_) {}
+      };
+      try { add(__liveOriginBase()); } catch (_) {}
+      try { add((loadSettings() || {}).origin); } catch (_) {}
+      try { if (typeof lastConnectHref !== 'undefined') add(lastConnectHref); } catch (_) {}
+      return Array.from(ports);
+    },
+  };
+}
+
 function createAppWindow(url, opts = {}) {
+  try {
+    if (__crdDispatch && typeof __crdDispatch.interceptCreateAppWindow === 'function') {
+      const handled = __crdDispatch.interceptCreateAppWindow(__crdDispatchContext(url, opts));
+      if (handled) return null;
+    }
+  } catch (e) {
+    try { fnosLog('warn', 'crd', 'crd.dispatch.error', { err: String((e && e.message) || e).slice(0, 160) }); } catch (_) {}
+  }
+  return __createAppWindowLegacy(url, opts);
+}
+
+function __createAppWindowLegacy(url, opts = {}) {
   const __cw_t0 = Date.now();
   // v4.0.41（用户反馈：改用 Tailscale 地址登录后，桌面快捷方式打不开 DSH）：
   // 快捷方式/manifest 里存的是旧 origin 的完整地址（公网 http://<host>:10300/app/xxx），
@@ -15203,6 +15305,107 @@ try {
     try { return require('./wechat-bridge.js').bridgeStatus(); }
     catch (e) { return { ok: false, reason: String((e && e.message) || e), clipboardMode: 'unknown', recent: [] }; }
   });
+  // v5.11（2026-12-25）：导出运行日志（助手面板「⬇ 导出运行日志」）
+  //   内容：主进程显示环境 + 页面运行日志（显示/DPI/指针映射/分辨率/操作）+ 桥状态 +
+  //   侧车操作日志（/api/oplog）+ 侧车服务日志（/api/sidecar/log）+ 客户端日志文件尾部
+  ipcMain.handle('wechat:runlog-export', async (evt) => {
+    const fs = require('fs');
+    const path = require('path');
+    let win = null;
+    try { win = BrowserWindow.fromWebContents(evt.sender); } catch (_) {}
+    try {
+      const now = new Date();
+      const p2 = (n) => String(n).padStart(2, '0');
+      const stamp = '' + now.getFullYear() + p2(now.getMonth() + 1) + p2(now.getDate()) + '-' + p2(now.getHours()) + p2(now.getMinutes()) + p2(now.getSeconds());
+      const L = [];
+      L.push('================ FN-WECHAT 运行日志 ================');
+      L.push('导出时间: ' + now.toISOString() + ' （本地 ' + now.toString() + '）');
+      try { L.push('客户端版本: ' + app.getVersion() + '  平台: ' + process.platform + ' ' + process.arch); } catch (_) {}
+      L.push('Electron: ' + process.versions.electron + ' / Chrome: ' + process.versions.chrome + ' / Node: ' + process.versions.node);
+      L.push('');
+      L.push('---- [1] 显示环境（主进程） ----');
+      try {
+        const { screen } = require('electron');
+        const ds = screen.getAllDisplays();
+        const pid = screen.getPrimaryDisplay().id;
+        L.push('显示器 (' + ds.length + '): ' + JSON.stringify(ds.map((d, i) => ({ i, id: d.id, primary: d.id === pid, bounds: d.bounds, workArea: d.workArea, scaleFactor: d.scaleFactor, rotation: d.rotation }))));
+        L.push('鼠标屏幕坐标: ' + JSON.stringify(screen.getCursorScreenPoint()));
+      } catch (e) { L.push('(读取显示器信息失败: ' + String((e && e.message) || e) + ')'); }
+      if (win && !win.isDestroyed()) {
+        try { L.push('微信窗口 bounds: ' + JSON.stringify(win.getBounds()) + '  内容: ' + JSON.stringify(win.getContentBounds()) + '  zoom: ' + win.webContents.getZoomFactor()); } catch (_) {}
+      }
+      L.push('');
+      L.push('---- [2] 页面运行日志：显示 / DPI / 指针 / 分辨率 / 操作 ----');
+      try {
+        if (win && !win.isDestroyed()) {
+          const t = await win.webContents.executeJavaScript("(function(){try{return (window.__wxRunLogDump?window.__wxRunLogDump():'[页面为旧版本：无 __wxRunLogDump]');}catch(e){return '[dump 出错] '+e;}})()", true);
+          L.push(String(t || '(空)'));
+        } else L.push('(没有微信窗口)');
+      } catch (e) { L.push('(读取页面运行日志失败: ' + String((e && e.message) || e) + ')'); }
+      L.push('');
+      L.push('---- [3] 桥 / 侧车状态 ----');
+      let base = '';
+      try {
+        const st = require('./wechat-bridge.js').bridgeStatus();
+        base = (st && st.bridge && st.bridge.base) || '';
+        try { L.push(JSON.stringify(st).slice(0, 4000)); } catch (_) { L.push('(bridgeStatus 序列化失败)'); }
+      } catch (e) { L.push('(bridgeStatus 失败: ' + String((e && e.message) || e) + ')'); }
+      L.push('');
+      L.push('---- [4] 侧车操作日志（最近 500 条，新的在前） ----');
+      try {
+        if (base) {
+          const r = await fetch(base + '/api/oplog?limit=500');
+          const j = await r.json();
+          const items = (j && j.items) || [];
+          L.push('共 ' + items.length + ' 条：');
+          for (const it of items) L.push(JSON.stringify(it));
+        } else L.push('(无桥接：拿不到侧车地址)');
+      } catch (e) { L.push('(读取侧车操作日志失败: ' + String((e && e.message) || e) + ')'); }
+      L.push('');
+      L.push('---- [5] 侧车服务日志（NAS 端，最近 400 行） ----');
+      try {
+        if (base) {
+          const r = await fetch(base + '/api/sidecar/log?lines=400');
+          const j = await r.json();
+          L.push(String((j && j.lines) || '(空)'));
+        } else L.push('(无桥接：拿不到侧车地址)');
+      } catch (e) { L.push('(读取侧车日志失败: ' + String((e && e.message) || e) + ')'); }
+      L.push('');
+      L.push('---- [6] 客户端日志文件（本机，最近 400 行） ----');
+      try {
+        const logPath = path.join(app.getPath('userData'), 'logs');
+        let names = [];
+        try { names = fs.readdirSync(logPath).filter((n) => /^fnos-\d{4}-\d{2}-\d{2}\.log$/.test(n)).sort(); } catch (_) {}
+        if (names.length) {
+          const cur = names[names.length - 1];
+          const txt = fs.readFileSync(path.join(logPath, cur), 'utf8');
+          const lines = txt.split(/\r?\n/);
+          L.push('日志目录: ' + logPath + '  文件: ' + cur + '（共 ' + lines.length + ' 行）');
+          L.push(lines.slice(-400).join('\n'));
+        } else L.push('(没有找到客户端日志文件: ' + logPath + ')');
+      } catch (e) { L.push('(读取客户端日志失败: ' + String((e && e.message) || e) + ')'); }
+      L.push('');
+      L.push('================ 结束 ================');
+      const content = L.join('\n');
+      const { dialog } = require('electron');
+      let dl = '';
+      try { dl = app.getPath('downloads'); } catch (_) {}
+      const opts = {
+        title: '导出微信运行日志',
+        defaultPath: path.join(dl || '', 'FN-WECHAT-运行日志-' + stamp + '.txt'),
+        filters: [{ name: '文本文件', extensions: ['txt'] }],
+      };
+      let res = null;
+      try { res = (win && !win.isDestroyed()) ? await dialog.showSaveDialog(win, opts) : await dialog.showSaveDialog(opts); }
+      catch (e) { return { ok: false, err: String((e && e.message) || e) }; }
+      if (!res || res.canceled || !res.filePath) return { ok: false, canceled: true };
+      fs.writeFileSync(res.filePath, content, 'utf8');
+      try { __wxLog('info', 'runlog.export', { path: res.filePath, bytes: content.length }); } catch (_) {}
+      return { ok: true, path: res.filePath, bytes: Buffer.byteLength(content, 'utf8') };
+    } catch (e) {
+      return { ok: false, err: String((e && e.message) || e) };
+    }
+  });
 } catch (_) {}
 
 function createMainWindow(partition, loadTarget) {
@@ -19153,7 +19356,14 @@ ipcMain.handle('settings:preview-titlebar', async (_e, opts) => {
     // 渲染层收到后无值可改，于是「点直角不即时生效」；这里按需带上（不带时保持现状不动）。
     // v3.0.74：四角新增 half（半圆角）——上两角圆、下两角直角
     if (opts && opts.barCorner) tbPayload.barCorner = __cornerNorm(opts.barCorner);
-    if (opts && opts.winCorner) tbPayload.winCorner = __cornerNorm(opts.winCorner);
+    if (opts && opts.winCorner) {
+      tbPayload.winCorner = __cornerNorm(opts.winCorner);
+      // v5.4.61：CRD 专用窗的窗口轮廓走原生 setShape，跟随预览即时刷新（并记住预览态，后续 relayout 不冲回）
+      try {
+        __crdPreviewCorners = __crdWinCorners({ winCorner: tbPayload.winCorner });
+        if (__crdDispatch && typeof __crdDispatch.refreshShape === 'function') __crdDispatch.refreshShape(__crdPreviewCorners);
+      } catch (_) {}
+    }
     // v3.0.76：透明度滑块拖动即时预览（只广播、不落盘，点「保存界面设置」才持久化）
     if (opts && opts.uiTransparentAlpha != null && Number.isFinite(Number(opts.uiTransparentAlpha))) {
       tbPayload.uiTransparentAlpha = Math.max(0, Math.min(100, Math.round(Number(opts.uiTransparentAlpha))));
@@ -19492,6 +19702,11 @@ ipcMain.handle('settings:set-ui-options', async (_e, opts) => {
     cachedSettings.uiTransparentAlpha = uiTransparentAlpha;
     cachedSettings.barCorner = barCorner;
     cachedSettings.winCorner = winCorner;
+    // v5.4.61：窗口四角保存后刷新 CRD 专用窗的原生 setShape（预览态转正、清空）
+    try {
+      __crdPreviewCorners = null;
+      if (__crdDispatch && typeof __crdDispatch.refreshShape === 'function') __crdDispatch.refreshShape(__crdWinCorners({ winCorner }));
+    } catch (_) {}
     // v3.0.70/75：点播 MPV 圆角跟随「窗口四角」三档；电视直播窗另看「标题栏四角」
     try { if (MpvPlayerMod && typeof MpvPlayerMod.setCornerStyle === 'function') MpvPlayerMod.setCornerStyle(__cornerNorm(winCorner), __cornerNorm(barCorner)); } catch (_) {}
     {

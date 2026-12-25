@@ -1,3 +1,12 @@
+## v5.11.0（2026-12-25）
+
+- **新增「运行日志」导出（用户 15:04：增加微信的运行日志功能，用户能导出日志，以供分析，日志涵盖所有的操作，包括显示等）** —— 起因：用户反馈双屏时「主屏点击正常，扩展屏幕点击错位」。
+  - `app/vm/webroot/fnos-drop.js`：新增内存环形缓冲运行日志（`__RL` 400 条 + 页面 console 200 条），记录 `boot` / `resize` / `move` / `dpr`（每 0.5s 盯 devicePixelRatio）/ `vis` / `ptr`（每次 pointerdown：client 坐标、screen 坐标、算给远端的 rx/ry、dpr）/ `in-sync` / `res-sync` / `prog`（进度卡文案）/ `js-err`；`window.__wxRunLogDump()` 输出文本 + 当前快照（dpr / innerWidth·Height / screenX·Y / screen.* / webrtcInput.m / _streamDensity / _inputDpr / streamResolutionDiverged / video-container / overlayInput / canvas buffer / video 尺寸）。
+  - `fnos-drop.js` 操作日志页新增「⬇ 导出运行日志」按钮（`window.fnosWechat.exportRunLog()`），并更新页头说明。
+  - `app/sidecar/wxsidecar.py`：新增只读接口 `GET /api/sidecar/log?lines=300`（侧车服务日志尾部，供导出用）。
+  - 修：`__wxResSync` 的「流缓冲 vs 容器」对账改成**物理像素**（容器 CSS 尺寸 × `_inputDpr()` 密度，取偶）；旧实现拿 buffer 直接比 CSS 尺寸，DPR≠1 的屏永远判不一致、12 次后放弃。新增 devicePixelRatio 变化监视：变化时立刻 `__wxSyncInput('dpr')` + `__wxResSync('dpr')` 并重置重试计数（拖到缩放不同的另一块屏时重新协商分辨率）。
+  - `index.html`：资源版本 `?v=5.5.4`。
+
 ## v5.10.10（2026-12-25）
 
 - **「微信助手」悬浮球改扁平化（用户 14:56：图标做成扁平化，但要仍然醒目）**：
