@@ -90,7 +90,7 @@ POLL_PATHS = {
     '/api/pick', '/api/oplog', '/api/bubbles', '/api/dlq', '/api/handoff', '/api/transfers',
     '/api/lanmode/status', '/api/win', '/api/pickfile', '/api/sidecar/log', '/api/relay/usage',
     '/api/relay/config', '/api/clip/state', '/api/clip/meta', '/api/clip/image', '/api/popup/status',
-    '/api/send/job', '/api/drop/job', '/health',
+    '/api/send/job', '/api/drop/job', '/health', '/api/nas/log', '/api/winlock/log',
     # 2026-12-25 20:07 实测：辅助客户端高频轮询（不加会淹掉操作记录）
     '/api/shot/poll', '/api/clip/text', '/api/events',
 }
@@ -3898,6 +3898,34 @@ class H(BaseHTTPRequestHandler):
                 except Exception:
                     txt = ''
                 self._send(200, {"ok": True, "lines": txt})
+            elif p == "/api/nas/log":
+                # v5.12.10（2026-12-26 用户）：NAS 端微信应用自身日志（看门狗 watch.log / 主控 info.log / *.out）尾部
+                #   只读白名单；「导出运行日志」用，不记 oplog
+                try:
+                    n = int(qs_get(q, "lines") or 200)
+                except Exception:
+                    n = 200
+                n = max(1, min(2000, n))
+                nm = str(qs_get(q, "name") or "watch.log")
+                NASLOG_NAMES = ("watch.log", "info.log", "sidecar.out", "watch.out", "redirect.out", "setup.out")
+                if nm not in NASLOG_NAMES:
+                    self._send(200, {"ok": False, "reason": "bad name", "allowed": list(NASLOG_NAMES)})
+                else:
+                    pv = os.path.dirname(DATA.rstrip('/'))
+                    cands = [os.path.join(pv, nm), os.path.join('/var/apps/wechat/var', nm), os.path.join('/vol3/@appdata/wechat', nm)]
+                    txt = ''
+                    for fp in cands:
+                        try:
+                            sz = os.path.getsize(fp)
+                            with open(fp, 'rb') as f:
+                                if sz > 600000:
+                                    f.seek(sz - 600000)
+                                raw = f.read()
+                            txt = '\n'.join(raw.decode('utf-8', 'replace').splitlines()[-n:])
+                            break
+                        except Exception:
+                            continue
+                    self._send(200, {"ok": True, "name": nm, "lines": txt})
             elif p == "/api/popup/status":
                 self._send(200, {'ok': True, 'stats': SWEEP_STATS, 'seen': list(SWEEP_SEEN.keys()), 'probe': sweep_once()})
             elif p == "/api/bubbles":

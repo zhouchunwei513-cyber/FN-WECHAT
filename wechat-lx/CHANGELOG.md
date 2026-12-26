@@ -1,3 +1,10 @@
+## v5.12.10（2026-12-26）
+
+- **导出运行日志新增 NAS 端应用日志**（用户 17:51「watch.log / sidecar.log 是 NAS 微信的日志吗，能做到微信助手的操作日志里导出吗」）
+  - `app/sidecar/wxsidecar.py`：新增只读端点 `GET /api/nas/log?name=watch.log|info.log|sidecar.out|watch.out|redirect.out|setup.out&lines=200`（白名单，读 `$PKGVAR/<name>`，即 `/var/apps/wechat/var` → `/vol3/@appdata/wechat`，从文件尾截 600KB 再取最后 n 行）；加入 `POLL_PATHS` 不记 oplog。
+  - 说明：`sidecar.log` 早已在「导出运行日志」`[5] 侧车服务日志`；缺的是看门狗 `watch.log`、主控 `info.log`、`sidecar.out` —— 已随客户端 5.4.68 的 `[9]` 段导出。
+  - 仅侧车热更新（未重打 FPK）。
+
 ## v5.12.9（2026-12-26）
 
 - **修大文件拖出失败 / 拖一下就开始中转 / 另存为改名**（用户 16:05「遇上大文件会拖拽到本地电脑失败」、16:06「另存为会将原文件名改掉」、16:09「确认信号是文件拖拽出了PC客户端微信窗口，现在只要拖拽一下就会触发中转」）
