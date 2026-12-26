@@ -2425,12 +2425,8 @@
       wxDragArm = { x: e.clientX, y: e.clientY, t: Date.now(), fired: false };
       try { if (typeof api.warmBubbles === 'function') api.warmBubbles(); } catch (_) {}
     }, true);
-    ov.addEventListener('pointermove', function (e) {
-      if (!wxDragArm || wxDragArm.fired || wxDragBusy) return;
-      if (!(e.buttons & 1)) { wxDragArm = null; return; }
-      var dx = e.clientX - wxDragArm.x, dy = e.clientY - wxDragArm.y;
-      if (Math.abs(dx) + Math.abs(dy) < 18) return;
-      if (Date.now() - wxDragArm.t < 140) return;
+    function wxDragFire() {
+      if (!wxDragArm || wxDragArm.fired) return;
       wxDragArm.fired = true;
       var r = wxClientToRemote(wxDragArm.x, wxDragArm.y);
       if (!r) return;
@@ -2441,7 +2437,31 @@
       wxReleasePointer(wxAx, wxAy);
       try { window.fnosWechat.dragOut({ rx: r.x, ry: r.y, cx: wxAx, cy: wxAy }); } catch (_) {}
       setTimeout(function () { wxDragBusy = false; }, 4000);
-    }, true);
+    }
+    function wxDragOutside(e) {
+      var M = 4;
+      var w = window.innerWidth || 0, h = window.innerHeight || 0;
+      return e.clientX < -M || e.clientY < -M || e.clientX > w + M || e.clientY > h + M;
+    }
+    function wxDragMove(e) {
+      if (!wxDragArm || wxDragArm.fired || wxDragBusy) return;
+      if (!(e.buttons & 1)) { wxDragArm = null; return; }
+      var dx = e.clientX - wxDragArm.x, dy = e.clientY - wxDragArm.y;
+      if (Math.abs(dx) + Math.abs(dy) < 18) return;
+      if (Date.now() - wxDragArm.t < 140) return;
+      // v5.12.9（2026-12-26 用户）：确认信号 = 指针拖出了客户端窗口（视口之外）；窗口内怎么拖都不触发
+      if (!wxDragOutside(e)) return;
+      wxDragFire();
+    }
+    ov.addEventListener('pointermove', wxDragMove, true);
+    // 指针出窗后事件不一定还派发到 ov —— 再挂一层 window 监听 + 出窗兜底
+    window.addEventListener('pointermove', function (e) { if (wxDragArm && !wxDragArm.fired) wxDragMove(e); }, true);
+    document.documentElement.addEventListener('mouseleave', function (e) {
+      if (!wxDragArm || wxDragArm.fired || wxDragBusy) return;
+      if ((e.buttons & 1) === 0) { wxDragArm = null; return; }
+      if (Date.now() - wxDragArm.t < 140) return;
+      wxDragFire();
+    });
     ov.addEventListener('pointerup', function () { wxDragArm = null; }, true);
     ov.addEventListener('pointercancel', function () { wxDragArm = null; }, true);
     document.addEventListener('wxh-drag-stage', function (e) {
@@ -2455,6 +2475,7 @@
       wxDragBusy = false;
       wxDragSuppress = Date.now() + 250;
       if (dd && dd.ok) progDone({ id: 'dragout', title: '拖到本机', stage: '拖出成功 ✓ 已交给你松手的地方', msg: dd.name || '', ttl: 2600 });
+      else if (dd && dd.reason === 'ready') progDone({ id: 'dragout', title: '拖到本机', stage: dd.err || '文件已下到本机，再拖一次就秒出 ✓', msg: dd.name || '', ttl: 6000 });
       else if (dd && dd.reason === 'miss') progDone({ id: 'dragout', title: '拖到本机', stage: '先从文件气泡上按住再拖（这里不是文件）', ttl: 2200 });
       else if (dd && dd.reason === 'no-win') progFail({ id: 'dragout', title: '拖到本机', stage: '拖出失败：没找到微信窗口', msg: hintLine(dd), ttl: 8000 });
       else {

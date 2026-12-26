@@ -2186,17 +2186,19 @@ def save_handle(wid, title):
         return
     if name and got != name:
         try:
-            sp = os.path.join(SAVE['dir'], got)
-            dp = os.path.join(SAVE['dir'], name)
-            if SAVE.get('drag') and os.path.exists(dp):
+            # v5.12.9：这一段跑在宿主进程上，/config 只在容器里 → 必须先 ctr_to_host，否则
+            # os.path.exists 永远 False → os.rename FileNotFoundError（另存为永远叫 wxdl-xxx）
+            hdir = ctr_to_host(SAVE['dir'])
+            sp = os.path.join(hdir, got)
+            dp = os.path.join(hdir, name)
+            if os.path.exists(dp):
                 try:
                     os.remove(dp)
                 except Exception:
                     pass
-            if not os.path.exists(dp):
-                os.rename(sp, dp)
-                log('save: renamed ' + got + ' -> ' + name)
-                got = name
+            os.replace(sp, dp)
+            log('save: renamed ' + got + ' -> ' + name)
+            got = name
         except Exception as e:
             log('save: rename failed ' + repr(e))
     host = ctr_to_host(SAVE['dir'] + '/' + got)

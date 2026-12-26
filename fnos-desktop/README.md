@@ -2,7 +2,7 @@
 
 > Windows 桌面客户端 for [fnOS 飞牛私有云](https://fnos.net/) — 独立窗口运行、多服务器登录态保持、内置 MPV 播放内核、系统托盘、启动密码、一键锁定 / 隐藏、玻璃质感界面。
 
-![version](https://img.shields.io/badge/version-5.4.55-blue)
+![version](https://img.shields.io/badge/version-5.4.67-blue)
 ![platform](https://img.shields.io/badge/platform-Windows%2010%20%2F%2011-success)
 ![license](https://img.shields.io/badge/license-MIT-lightgrey)
 ![electron](https://img.shields.io/badge/Electron-44-47848F?logo=electron&logoColor=white)
@@ -34,9 +34,9 @@
 
 ## 📦 下载
 
-最新版本 **v5.4.55**（[发布页](https://github.com/zhouchunwei513-cyber/fnos-desktop/releases/latest)）：
+最新版本 **v5.4.67**（[发布页](https://github.com/zhouchunwei513-cyber/fnos-desktop/releases/latest)）：
 
-- **安装版**（推荐）：`FNOS-5.4.55-setup.exe`（约 140 MB，Win10 1809+ / Win11 x64，含内置 MPV）
+- **安装版**（推荐）：`FNOS-5.4.67-setup.exe`（约 140 MB，Win10 1809+ / Win11 x64，含内置 MPV）
 
 > 安装到当前用户目录，**无需管理员权限**，默认创建桌面和开始菜单快捷方式。
 
@@ -168,7 +168,57 @@ npm run dist
 
 见 [CHANGELOG.md](./CHANGELOG.md)。完整历史见 [Releases](../../releases)。
 
-### v5.4.55（当前）
+### v5.4.67（当前）
+
+- **拖拽发文件体验**：气泡 size（如 `142.4M`）正确解析、缓存判定近似大小、并发下载去重；首次拖出未缓存不再假装成功，提示「已下到本机，再拖一次就秒出」；拖出触发改为指针出客户端窗口
+- **修复同一微信窗口挂两个 WeChatBridge**（`startFor` 并发竞态）：点「发送文件」弹两个选择框、同一文件传两次等问题
+
+### v5.4.66
+
+- 修 `startFor()` 并发竞态：`starting` 表共享同一在途 Promise（did-finish-load 与 IPC 并发时不再建两个桥）
+
+### v5.4.65
+
+- **运行日志更全**：导出运行日志新增 `[7]` 微信窗口盾（winlock）日志与 `[8]` 主进程 `wechat:*` IPC 调用时间线（环形 400 条，含耗时/参数摘要）
+
+### v5.4.64
+
+- **发送文件不再误报超时**：`/api/send` 超时 60s → 180s，配合侧车 v5.11.1 的发送串行排队
+
+### v5.4.63
+
+- **导出运行日志**：微信助手「操作日志」页新增「⬇ 导出运行日志」按钮，一个 txt 含显示环境 / 页面日志 / 桥状态 / 侧车日志 / 客户端日志尾部
+
+### v5.4.62
+
+- **谷歌 Mac 远程（CRD）画面四角**：设置「窗口四角」后，远程桌面画面（顶部菜单栏 / 底部 Dock）四角也按档位裁成圆角（大圆角 20px），不再只有窗口外轮廓变圆
+
+### v5.4.61
+
+- **谷歌 Mac 远程（CRD）窗口四角修复**：窗口轮廓改用「窗口四角」语义（上沿不再取标题栏四角）；改「窗口四角」预览/保存后立即 `win.setShape` 重套，无需重开窗口
+
+### v5.4.60
+
+- **谷歌 Mac 远程（CRD）集成**：点击 FPK 应用先探测 `GET /api/launch`，`launch_mode=electron_crd` → 打开 CRD 专用窗口（复用自绘标题栏 + 独立持久分区、单例、权限白名单）；其余回退原逻辑
+- **微信助手发送失败提示**：`classifyFailure` 502 分支提前到 too-big 之前，1G 超限不再误报成「超过 20MB」等；补 1G 专属提示
+
+### v5.4.59
+
+- **微信助手（飞牛版）发送失败提示更准确**：`/api/send` 失败时优先展示侧车回传的真实原因；`classifyFailure` 新增「微信没有完成发送：<原因>」分支，不再把 502 一律误报成「微信容器未运行或未就绪」
+
+### v5.4.58
+
+- 微信助手交叉审核第 2 轮整改：pick 兜底恢复（桥未建时 2.5s 后出卡片）、reveal-file 归因、apiGet 超时、pickTick in-flight 保护
+
+### v5.4.57
+
+- 微信助手第 1 轮审核整改：pollPickFile 改走真 `/api/pick`、open-file 失败可见、pick 卡片四态、拖出失败显示 err/hint、ensureBridge await、面板自动刷新
+
+### v5.4.56
+
+- **微信（飞牛版）文件收发与进度**：发送文件改流式上传（字节级进度）；下行文件保存/打开失败给出可读原因 + 下一步建议；新增 `bridgeStatus()`；拖放失败不再静默（系统通知）
+
+### v5.4.55
 
 - **主窗口比例**：下拉加入「默认 · 记住上次」（默认项，不强制比例、沿用上次窗口大小）；选项：默认 · 记住上次 / 宽屏 16:9 / 黄金 16:10 / 经典 4:3 / 超宽 21:9 / 自由 · 不锁定
 

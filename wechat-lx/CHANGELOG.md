@@ -1,3 +1,10 @@
+## v5.12.9（2026-12-26）
+
+- **修大文件拖出失败 / 拖一下就开始中转 / 另存为改名**（用户 16:05「遇上大文件会拖拽到本地电脑失败」、16:06「另存为会将原文件名改掉」、16:09「确认信号是文件拖拽出了PC客户端微信窗口，现在只要拖拽一下就会触发中转」）
+  - `app/sidecar/wxsidecar.py` save_handle：改名的 os.path.exists / os.rename 用的是容器路径 `/config/relay/outbox`，跑在宿主进程上 → FileNotFoundError，另存为永远叫 `wxdl-<ts>`。改用 `ctr_to_host(SAVE['dir'])`，并 `os.replace` 覆盖同名旧件。
+  - `app/vm/webroot/fnos-drop.js` wxWireDragOut：触发条件从「窗口内拖 18px」改成「指针拖出客户端窗口（视口外）」，另挂 window pointermove + documentElement mouseleave 兜底；wxh-drag-end 新增 `reason='ready'`（已缓存，再拖一次秒出）。
+  - `app/sidecar/wxsidecar.py` + `app/vm/webroot/fnos-drop.js` 均热部署（webroot + 侧车）。
+
 ## v5.12.8（2026-12-26）
 
 - **增强日志：页面状态自检**（用户 13:57「微信启动时一直显示这个画面，你看一下日志能分析到原因不，如果日志不体现，你增强日志记录功能」）
