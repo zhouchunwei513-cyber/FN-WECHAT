@@ -967,6 +967,8 @@
   var histBox = null, histEmpty = null, cfgIn = null, cfgStatus = null, cfgHost = null;
   var opBox = null, opEmpty = null;
   var clStat = null, clEnter = null, clExit = null;
+  // v5.12.7（2026-12-26 用户 m02478）：关掉「本机文件 / 本机关联程序打开」整套入口（隐藏 UI；要恢复改成 true）
+  var LOCAL_FILES_UI = false;
   var locBox = null, locEmpty = null, locDir = '';
   var cfgLocalIn = null, cfgLocalStatus = null;
   var TABS = {};
@@ -1129,10 +1131,12 @@
     var locRowBox = el('div', '', '');
     locRowBox.className = 'wxh-row';
     locRowBox.appendChild(locRefresh);
-    histWrap.appendChild(locLabel);
-    histWrap.appendChild(locBox);
-    histWrap.appendChild(locEmpty);
-    histWrap.appendChild(locRowBox);
+    if (LOCAL_FILES_UI) {
+      histWrap.appendChild(locLabel);
+      histWrap.appendChild(locBox);
+      histWrap.appendChild(locEmpty);
+      histWrap.appendChild(locRowBox);
+    }
 
     histWrap.appendChild(histBox);
     histWrap.appendChild(histEmpty);
@@ -1195,9 +1199,11 @@
     rowL.className = 'wxh-row';
     rowL.appendChild(cfgLocalIn);
     rowL.appendChild(saveLocalB);
-    setWrap.appendChild(lLabel);
-    setWrap.appendChild(rowL);
-    setWrap.appendChild(cfgLocalStatus);
+    if (LOCAL_FILES_UI) {
+      setWrap.appendChild(lLabel);
+      setWrap.appendChild(rowL);
+      setWrap.appendChild(cfgLocalStatus);
+    }
 
     // ---- v5.7（小欧 / AC-30）：本机中转占用 + 一键清理（带确认） ----
     var locUsage = el('div', '', '本机中转占用：统计中…');
@@ -1228,8 +1234,10 @@
     });
     locCleanRow.appendChild(bLocClean);
     locCleanRow.appendChild(bLocOpen2);
-    setWrap.appendChild(locUsage);
-    setWrap.appendChild(locCleanRow);
+    if (LOCAL_FILES_UI) {
+      setWrap.appendChild(locUsage);
+      setWrap.appendChild(locCleanRow);
+    }
 
     // ---- v5.4.4：右键默认让给微信自己的菜单（自建菜单会和它重叠），原有的本机操作收到这里 ----
     var cLabel = el('div', '', '本机剪贴板（本机→微信 或 微信→本机；微信窗内右键现在是微信自己的菜单，按住 Alt 再右键才是我们的菜单）');
@@ -1272,7 +1280,7 @@
     });
     cRow.appendChild(bPaste);
     cRow.appendChild(bSync);
-    cRow.appendChild(bOpen);
+    if (LOCAL_FILES_UI) cRow.appendChild(bOpen);
     setWrap.appendChild(cLabel);
     setWrap.appendChild(cRow);
 
@@ -1449,7 +1457,7 @@
 
   // ---- v5.4.6：本机中转目录文件列表（拖到桌面 / 双击 / 右键本机菜单）----
   function loadLocal() {
-    if (!locBox) return;
+    if (!LOCAL_FILES_UI || !locBox) return;
     var api = wxApi();
     if (!api || typeof api.listLocalFiles !== 'function') {
       locBox.innerHTML = '';
@@ -1674,7 +1682,7 @@
       });
       acts.appendChild(bCopy);
       // ---- 返工 P1-1：有客户端桥且有本机路径时加「打开 / 定位」（openFile / revealFile） ----
-      if (wxApi() && localPathOf(it)) {
+      if (LOCAL_FILES_UI && wxApi() && localPathOf(it)) {
         var bOpen = el('button', '', '打开');
         bOpen.className = 'wxh-btn';
         bOpen.addEventListener('click', function () { openLocal(it, false); });
@@ -1737,6 +1745,7 @@
 
   // ---- 返工 P1-1：打开 / 定位（openFile / revealFile，本机路径）----
   function openLocal(it, reveal) {
+    if (!LOCAL_FILES_UI) return;
     var api = wxApi();
     var fn = api && (reveal ? api.revealFile : api.openFile);
     if (typeof fn !== 'function') { toast('请在飞牛客户端里使用该功能'); return; }
@@ -2461,4 +2470,65 @@
   window.addEventListener('resize', function () { __wxDiagSend('resize'); });
   var WX_DIAG_MODE = /[?&]diag=1/.test(location.search || '');
   if (WX_DIAG_MODE) document.addEventListener('pointerdown', function (e) { __wxDiagSend('down ' + Math.round(e.clientX) + ',' + Math.round(e.clientY)); }, true);
+  // ---- v5.12.8（2026-12-26 用户）：页面状态自检 → 侧车 oplog「页面状态」 ----
+  // 起因：「微信启动时一直显示飞牛 logo 画面」，但客户端日志 / 侧车日志 / 微信日志都没痕迹（页面自己不说话）。
+  // 每 2s 采一次：文档 readyState、#app 渲染了什么、视频流 #stream 的尺寸/状态、selkies 最后一条日志、
+  // WebSocket 事件、页面 error；只在变化时 POST 一次（另有 ev=stuck：加载完 15s 还没画面，每分钟一条）。
+  (function () {
+    if (window.__wxPageReport) return;
+    window.__wxPageReport = true;
+    var T0 = Date.now(), lastSig = '', lastStuck = 0, wsTail = [], errTail = [];
+    function pushTail(a, m) { try { a.push(String(m).slice(0, 120)); if (a.length > 6) a.shift(); } catch (_) {} }
+    try {
+      if (window.WebSocket && !window.WebSocket.__wxWrapped) {
+        var WP = new Proxy(window.WebSocket, { construct: function (T, a) {
+          var w = new T(a[0], a[1]);
+          try {
+            pushTail(wsTail, 'new ' + String(a[0] || '').replace(/^wss?:\/\//, '').slice(0, 70));
+            w.addEventListener('open', function () { pushTail(wsTail, 'open'); });
+            w.addEventListener('close', function (e) { pushTail(wsTail, 'close ' + (e && e.code)); });
+            w.addEventListener('error', function () { pushTail(wsTail, 'error'); });
+          } catch (_) {}
+          return w;
+        } });
+        try { WP.__wxWrapped = true; } catch (_) {}
+        window.WebSocket = WP;
+      }
+    } catch (_) {}
+    try {
+      window.addEventListener('error', function (e) { pushTail(errTail, 'error ' + String((e && e.message) || (e && e.type) || '') + ' @' + String((e && e.filename) || '').slice(-40)); }, true);
+      window.addEventListener('unhandledrejection', function (e) { pushTail(errTail, 'reject ' + String((e && e.reason) || '')); });
+      var ce = console.error;
+      console.error = function () { try { pushTail(errTail, 'console.error ' + Array.prototype.join.call(arguments, ' ')); } catch (_) {} return ce.apply(console, arguments); };
+    } catch (_) {}
+    function snap(ev) {
+      var v = document.getElementById('stream') || document.querySelector('video');
+      var app = document.getElementById('app');
+      var lg = (window.selkiesLogs && window.selkiesLogs.log) || [];
+      var kd = [];
+      try { if (app) for (var i = 0; i < app.children.length && i < 5; i++) { var c = app.children[i]; kd.push((c.tagName || '') + '#' + (c.id || '') + '.' + String(c.className || '').slice(0, 24)); } } catch (_) {}
+      return { ev: ev, ti: String(document.title || '').slice(0, 40), rs: document.readyState, hd: document.hidden ? 1 : 0,
+        app: app ? app.children.length : -1, kd: kd,
+        vid: v ? [v.videoWidth || 0, v.videoHeight || 0, v.readyState, v.paused ? 1 : 0, Math.round(v.currentTime || 0)] : null,
+        sl: lg.length ? String(lg[lg.length - 1]).slice(0, 110) : '', ws: wsTail.slice(-3), err: errTail.slice(-2),
+        up: Math.round((Date.now() - T0) / 1000) };
+    }
+    function send(ev) {
+      try {
+        var body = JSON.stringify(snap(ev));
+        apiFetch('/api/clientlog', { method: 'POST', cache: 'no-store', headers: { 'Content-Type': 'application/json' }, body: body }).catch(function () {});
+      } catch (_) {}
+    }
+    function tick() {
+      try {
+        var o = snap('t');
+        var sig = [o.rs, o.hd, o.app, o.kd.join(','), o.vid ? o.vid[0] + 'x' + o.vid[1] + ':' + o.vid[2] + ':' + o.vid[3] : '-', o.sl, o.ws.join('|'), o.err.join('|')].join(' | ');
+        if (sig !== lastSig) { lastSig = sig; send('state'); }
+        var bad = o.rs === 'complete' && (!o.vid || !o.vid[0]);
+        if (bad) { if (!lastStuck) lastStuck = Date.now(); if (Date.now() - lastStuck > 60000) { lastStuck = Date.now(); send('stuck'); } } else lastStuck = 0;
+      } catch (_) {}
+    }
+    setTimeout(function () { send('boot'); }, 2500);
+    setInterval(tick, 2000);
+  })();
 })();

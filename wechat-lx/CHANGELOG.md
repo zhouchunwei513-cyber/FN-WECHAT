@@ -1,3 +1,28 @@
+## v5.12.8（2026-12-26）
+
+- **增强日志：页面状态自检**（用户 13:57「微信启动时一直显示这个画面，你看一下日志能分析到原因不，如果日志不体现，你增强日志记录功能」）
+  - 背景：「卡在飞牛 logo 画面」在现有全部日志（客户端 `fnos-*.log`、侧车 log、微信 xlog、`docker logs`）里都没有记录可查 → 让页面自己说话。
+  - `app/vm/webroot/fnos-drop.js` 末尾新增「页面状态自检」：每 2s 采样 `document.readyState` / `hidden` / `#app` 子节点（前 5 个 `tag#id.class`）/ `#stream` 视频 `[w,h,readyState,paused]` / `window.selkiesLogs.log` 最后一条 / WebSocket open·close·error / 页面 error、unhandledrejection、console.error；**只在变化时** `POST /api/clientlog`（ev=state；启动 2.5s 后 ev=boot）；`readyState==='complete'` 且 15s 仍无视频画面 → 每分钟一次 ev=stuck。
+  - `app/sidecar/wxsidecar.py`：新增 `POST /api/clientlog` → oplog 写「页面状态 · <ev>」（arg=页面标题，msg=状态 JSON ≤290 字）；`_oplog_note` 对 `/api/clientlog` 跳过不重复记。
+  - `index.html`：`?v=5.5.10` → `?v=5.5.11`（fnos-drop.js / helper.css 缓存版本号）；`manifest` 5.12.7 → 5.12.8。
+  - webroot + 侧车热部署后在 14:21 随 FPK 5.12.8 发 GitHub（本版 FPK 含 5.12.6/5.12.7/5.12.8 全部改动）。
+
+## v5.12.7（2026-12-26）
+
+- **关掉「本机文件 / 本机关联程序打开」整套入口**（用户 m02478：把微信助手里那套入口关掉）
+  - `app/vm/webroot/fnos-drop.js`：新增开关 `LOCAL_FILES_UI = false`（要恢复改 true）。
+  - 隐藏：页面「本机文件」区（标题/列表/空状态）、设置页「本机中转目录」块（状态 + 占用/清理）、
+    历史行「打开 / 定位」按钮、「打开本机中转目录」按钮；`loadLocal()/openLocal()` 直接 return。
+  - 底层能力保留：本机中转目录配置与占用统计（拖拽发送 / 另存为仍用）照旧。
+  - 仅 webroot 热更新（md5 `e0f8927a…`，121,118 B），FPK 未重打、未推 GitHub。
+
+## v5.12.6（2026-12-26）
+
+- **操作日志记录微信的所有操作**（用户 11:03「你的日志要记录微信的所有操作」）
+  - 侧车对微信的每次 pelorus 操作落 oplog：`save_tool()`（click/type/key/window）与 `pelorus_click_ref()` → op `微信点击 / 微信输入 / 微信按键 / 微信窗口`（arg=参数 JSON、msg=返回摘要、含耗时 ms）；`look` 轮询不记；发送文件对话框坐标回退点击、点「发送」按钮、对话框按钮、气泡菜单点击补记 `微信点击`。
+  - 用户在微信窗口里的操作：容器内 X 记录器（XInput2 raw events，`/tmp/wx_oprec.py`）→ `/config/.wx_oprec.jsonl` → 侧车每秒增量转 oplog：`用户点击 / 用户滚轮 / 用户按键 / 用户输入`（可打印连续按键合并）；侧车每 15s 自检拉起记录器。
+  - `manifest`：5.12.5 → 5.12.6（仅侧车热部署，FPK 未重打）。
+
 ## v5.12.5（2026-12-25）
 
 - **运行日志「要记录所有的操作」+ 没点退出却老弹「是否退出微信」取证**（用户 19:28）

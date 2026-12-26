@@ -19,22 +19,22 @@
 | 目录 | 说明 |
 |---|---|
 | `wechat-lx/` | **NAS 端应用（FPK）源码**：飞牛应用中心包，含 Selkies 画面入口、6082 侧车（`wxsidecar.py`）、WebRTC 网页助手（`wxrelay.html` / `fnos-drop.js`）、打包脚本 `pack.sh` |
-| `fnos-desktop/` | **飞牛 Windows 客户端源码**（Electron）：微信助手面板、剪贴板桥、文件桥、另存为/拖出等 —— 本仓库含截至 v5.4.65 的版本 |
-| `release/` | 可直接安装的成品：`wechat-5.12.5-x86.fpk` |
+| `fnos-desktop/` | **飞牛 Windows 客户端源码**（Electron）：微信助手面板、剪贴板桥、文件桥、另存为/拖出等 —— 本仓库含截至 v5.4.66 的版本 |
+| `release/` | 可直接安装的成品：`wechat-5.12.8-x86.fpk` |
 | `screenshots/` | 软件页面截图（示例数据，**不含任何真实聊天 / 联系人等隐私**） |
 
 ## ⬇️ 成品下载
 
 | 文件 | 大小 | MD5 | 说明 |
 |---|---|---|---|
-| [`release/wechat-5.12.5-x86.fpk`](release/wechat-5.12.5-x86.fpk) | 1,105,270 B | `129e644c2743e7f6257d5f98186573d1` | 飞牛应用中心直接安装（NAS 端） |
+| [`release/wechat-5.12.8-x86.fpk`](release/wechat-5.12.8-x86.fpk) | 1,110,024 B | `9b1e82162818b4a34a46e1a469956f24` | 飞牛应用中心直接安装（NAS 端） |
 
 > Windows 客户端请用**带微信助手的自编译飞牛客户端**（论坛帖：<https://club.fnnas.com/forum.php?mod=viewthread&tid=75617>）。
 > 仓库里的 `fnos-desktop/` 是它的源码。
 
 ## 🚀 安装（三步）
 
-1. **NAS 端**：飞牛「应用中心」→ 手动安装 `release/wechat-5.12.5-x86.fpk` → 点「启用」。
+1. **NAS 端**：飞牛「应用中心」→ 手动安装 `release/wechat-5.12.8-x86.fpk` → 点「启用」。
    浏览器打开 `http://<飞牛IP>:6080/`（飞牛客户端桌面图标也是它）。
 2. **首次向导**：准备底座 → 下载 / 导入 Linux 版微信安装包 → 安装并启动。
 3. **扫码登录**：用手机微信扫描 NAS 画面里的二维码。

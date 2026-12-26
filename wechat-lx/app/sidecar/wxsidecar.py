@@ -98,6 +98,16 @@ POLL_GAP = 120.0
 POLL_LAST = {}
 POLL_LOCK = threading.Lock()
 
+# ---- v5.12.6（2026-12-26 11:03 用户）：「你的日志要记录微信的所有操作」 ----
+#   ① 侧车对微信做的每个 pelorus 操作（点击 / 输入 / 按键 / 窗口）都落 oplog（_wx_tool_oplog：save_tool / pelorus_click_ref）
+#   ② 坐标点击（xdotool click，回退路径）也落 oplog「微信点击」
+#   ③ 用户在微信里的操作（鼠标点击、滚轮、键盘）：容器里跑 X 记录器 wx_oprec.py（宿主 docker exec 拉起）
+#      → 追加 <DATA>/.wx_oprec.jsonl（容器 /config = 同一目录）→ 侧车 oprec_loop 读新行 → oplog（用户点击 / 用户滚轮 / 用户按键 / 用户输入）
+OPREC_F = os.path.join(DATA, '.wx_oprec.jsonl')
+OPREC_POS = [0]
+OPREC_ENSURE = [0.0]
+OPREC_KEYBUF = {'t': 0.0, 'buf': '', 'w': ''}
+
 
 def oplog(op, ok, arg='', msg='', ms=None):
     rec = {'ts': int(time.time()), 'time': time.strftime('%Y-%m-%d %H:%M:%S'),
@@ -720,6 +730,271 @@ def winwatch_loop():
     while True:
         time.sleep(2.0)
         winwatch_tick()
+
+
+# ---------------- v5.12.6：用户在微信里的操作记录（鼠标点击 / 滚轮 / 键盘） ----------------
+# 容器内 X 记录器：python3 + ctypes libX11 轮询（XQueryPointer / XQueryKeymap），不依赖 python-xlib/evdev；
+# 0.08s 一轮：鼠标键按下边沿 → click/scroll（带坐标+当时前台窗口名）；键盘按下边沿 → key（keysym + 修饰键）。
+# 写 /config/.wx_oprec.jsonl（容器 /config 就是宿主 <DATA>），侧车 oprec_loop 读新行转 oplog。
+OPREC_PY = r'''import ctypes, json, subprocess, sys, time
+from ctypes import c_int, c_uint, c_ulong, c_ubyte, c_char_p, c_void_p, POINTER, byref, Structure, c_long
+LOG = sys.argv[1] if len(sys.argv) > 1 else '/config/.wx_oprec.jsonl'
+X = ctypes.CDLL('libX11.so.6')
+XI = ctypes.CDLL('libXi.so.6')
+X.XOpenDisplay.restype = c_void_p
+X.XOpenDisplay.argtypes = [c_char_p]
+X.XDefaultRootWindow.restype = c_ulong
+X.XDefaultRootWindow.argtypes = [c_void_p]
+X.XFlush.argtypes = [c_void_p]
+X.XPending.argtypes = [c_void_p]
+X.XNextEvent.argtypes = [c_void_p, c_void_p]
+X.XGetEventData.argtypes = [c_void_p, c_void_p]
+X.XFreeEventData.argtypes = [c_void_p, c_void_p]
+X.XQueryPointer.restype = c_int
+X.XQueryPointer.argtypes = [c_void_p, c_ulong, POINTER(c_ulong), POINTER(c_ulong), POINTER(c_int),
+                            POINTER(c_int), POINTER(c_int), POINTER(c_int), POINTER(c_uint)]
+X.XQueryKeymap.restype = c_int
+X.XQueryKeymap.argtypes = [c_void_p, c_char_p]
+X.XkbKeycodeToKeysym.restype = c_ulong
+X.XkbKeycodeToKeysym.argtypes = [c_void_p, c_uint, c_int, c_int]
+X.XKeysymToString.restype = c_char_p
+X.XKeysymToString.argtypes = [c_ulong]
+X.XKeysymToKeycode.restype = c_uint
+X.XKeysymToKeycode.argtypes = [c_void_p, c_ulong]
+X.XQueryExtension.argtypes = [c_void_p, c_char_p, POINTER(c_int), POINTER(c_int), POINTER(c_int)]
+XI.XIQueryVersion.argtypes = [c_void_p, POINTER(c_int), POINTER(c_int)]
+XI.XISelectEvents.argtypes = [c_void_p, c_ulong, c_void_p, c_int]
+
+
+class EV(Structure):
+    _fields_ = [('pad', c_long * 24)]
+
+
+class XIM(Structure):
+    _fields_ = [('deviceid', c_int), ('mask_len', c_int), ('mask', c_void_p)]
+
+
+dpy = None
+while dpy is None:
+    dpy = X.XOpenDisplay(None)
+    if not dpy:
+        time.sleep(1)
+root = X.XDefaultRootWindow(dpy)
+op = c_int(); d1 = c_int(); d2 = c_int()
+X.XQueryExtension(dpy, b'XInputExtension', byref(op), byref(d1), byref(d2))
+maj = c_int(2); mn = c_int(2)
+whether = XI.XIQueryVersion(dpy, byref(maj), byref(mn))
+mask_buf = (c_ubyte * 3)()
+for _e in (13, 14, 15, 16):
+    mask_buf[_e // 8] |= 1 << (_e % 8)
+xm = XIM()
+xm.deviceid = 1
+xm.mask_len = 3
+xm.mask = ctypes.addressof(mask_buf)
+XI.XISelectEvents(dpy, root, byref(xm), 1)
+X.XFlush(dpy)
+
+
+def bit(kb, kc):
+    return bool(kb[kc >> 3] & (1 << (kc & 7)))
+
+
+MODS = {}
+for nm_, ks_ in (('Shift_L', 0xffe1), ('Shift_R', 0xffe2), ('Control_L', 0xffe3), ('Control_R', 0xffe4),
+                 ('Alt_L', 0xffe9), ('Alt_R', 0xffea), ('Super_L', 0xffeb), ('Super_R', 0xffec)):
+    kc_ = X.XKeysymToKeycode(dpy, ks_)
+    if kc_:
+        MODS[kc_] = nm_
+SHIFT_L = X.XKeysymToKeycode(dpy, 0xffe1)
+
+
+def keymap():
+    buf = ctypes.create_string_buffer(32)
+    X.XQueryKeymap(dpy, buf)
+    return bytes(buf.raw)
+
+
+def ptr():
+    rr, cr = c_ulong(), c_ulong()
+    rx, ry, wx_, wy_ = c_int(), c_int(), c_int(), c_int()
+    m = c_uint()
+    try:
+        X.XQueryPointer(dpy, root, byref(rr), byref(cr), byref(rx), byref(ry), byref(wx_), byref(wy_), byref(m))
+        return rx.value, ry.value
+    except Exception:
+        return 0, 0
+
+
+_wc = {'t': 0.0, 'v': ''}
+
+
+def wname():
+    now = time.time()
+    if now - _wc['t'] < 0.8:
+        return _wc['v']
+    v = ''
+    try:
+        r = subprocess.run(['xdotool', 'getactivewindow', 'getwindowname'], capture_output=True, text=True, timeout=2)
+        if r.returncode == 0:
+            v = (r.stdout or '').strip()[:80]
+    except Exception:
+        pass
+    _wc['t'] = now
+    _wc['v'] = v
+    return v
+
+
+def emit(o):
+    o['ts'] = time.time()
+    try:
+        with open(LOG, 'a', encoding='utf-8') as f:
+            f.write(json.dumps(o, ensure_ascii=False) + chr(10))
+    except Exception:
+        pass
+
+
+BTN = {1: 'left', 2: 'middle', 3: 'right', 4: 'up', 5: 'down'}
+down = set()
+ev = EV()
+while True:
+    if not X.XPending(dpy):
+        time.sleep(0.01)
+        continue
+    X.XNextEvent(dpy, byref(ev))
+    raw = bytes(ev.pad)
+    if int.from_bytes(raw[0:4], 'little') != 35 or int.from_bytes(raw[32:36], 'little') != op.value:
+        continue
+    if not X.XGetEventData(dpy, byref(ev)):
+        continue
+    data = int.from_bytes(bytes(ev.pad)[48:56], 'little')
+    if not data:
+        continue
+    b = ctypes.string_at(data, 64)
+    X.XFreeEventData(dpy, byref(ev))
+    evtype = int.from_bytes(b[36:40], 'little', signed=True)
+    kc = int.from_bytes(b[56:60], 'little', signed=True)
+    if evtype == 15:
+        if kc in BTN:
+            x, y = ptr()
+            if kc <= 3:
+                emit({'k': 'click', 'b': BTN[kc], 'x': x, 'y': y, 'w': wname()})
+            else:
+                emit({'k': 'scroll', 'dir': BTN[kc], 'x': x, 'y': y, 'w': wname()})
+    elif evtype == 13:
+        if kc in down:
+            continue
+        down.add(kc)
+        if kc in MODS:
+            continue
+        kb = keymap()
+        lvl = 1 if bit(kb, SHIFT_L) else 0
+        ks = X.XkbKeycodeToKeysym(dpy, kc, 0, lvl)
+        if not ks:
+            ks = X.XkbKeycodeToKeysym(dpy, kc, 0, 0)
+        s = X.XKeysymToString(ks)
+        s = s.decode('utf-8', 'replace') if s else ('kc' + str(kc))
+        mods = [MODS[k] for k in sorted(MODS) if bit(kb, k)]
+        emit({'k': 'key', 'key': s, 'mods': mods, 'w': wname()})
+    elif evtype == 14:
+        down.discard(kc)
+'''
+
+
+def oprec_running():
+    try:
+        p = subprocess.run(['docker', 'exec', CONTAINER, 'pgrep', '-f', '[w]x_oprec.py'], capture_output=True, text=True, timeout=15)
+        return p.returncode == 0 and bool((p.stdout or '').strip())
+    except Exception:
+        return False
+
+
+def oprec_ensure():
+    """v5.12.6：保证容器里 X 记录器活着（不在就写脚本 + docker exec -d 拉起）。"""
+    if oprec_running():
+        return True
+    try:
+        subprocess.run(['docker', 'exec', '-i', CONTAINER, 'bash', '-c', 'cat > /tmp/wx_oprec.py'], input=OPREC_PY, text=True, timeout=30)
+        subprocess.run(['docker', 'exec', '-d', CONTAINER, 'bash', '-lc',
+                        'export DISPLAY=' + DISPLAY + '; exec python3 /tmp/wx_oprec.py /config/.wx_oprec.jsonl'],
+                       capture_output=True, timeout=30)
+        log('oprec: recorder started')
+        return True
+    except Exception as ex:
+        log('oprec: start failed ' + repr(ex))
+        return False
+
+
+def oprec_flush():
+    b = OPREC_KEYBUF.get('buf') or ''
+    if not b:
+        return
+    w = OPREC_KEYBUF.get('w') or ''
+    OPREC_KEYBUF['buf'] = ''
+    oplog('用户输入', True, arg=('键入 ' + b)[:160], msg=('窗口: ' + w) if w else '')
+
+
+def oprec_tick():
+    """v5.12.6：把容器记录器的新行转 oplog；连续可打印按键 2s 内合并成一条「用户输入」。"""
+    if time.time() - OPREC_ENSURE[0] > 15:
+        OPREC_ENSURE[0] = time.time()
+        if not oprec_running():
+            oprec_ensure()
+    try:
+        sz = os.path.getsize(OPREC_F)
+    except Exception:
+        sz = -1
+    if sz >= 0:
+        if sz < OPREC_POS[0]:
+            OPREC_POS[0] = 0
+        if sz > OPREC_POS[0]:
+            with open(OPREC_F, 'r', encoding='utf-8', errors='replace') as f:
+                f.seek(OPREC_POS[0])
+                chunk = f.read()
+                OPREC_POS[0] = f.tell()
+            for ln in chunk.splitlines():
+                ln = ln.strip()
+                if not ln:
+                    continue
+                try:
+                    e = json.loads(ln)
+                except Exception:
+                    continue
+                k = e.get('k')
+                w = str(e.get('w') or '')
+                if k == 'click':
+                    oprec_flush()
+                    bn = {'left': '左键', 'middle': '中键', 'right': '右键'}.get(e.get('b'), str(e.get('b')))
+                    oplog('用户点击', True, arg='鼠标%s (%s,%s)' % (bn, e.get('x'), e.get('y')), msg=('窗口: ' + w) if w else '')
+                elif k == 'scroll':
+                    oprec_flush()
+                    sd = '向上' if e.get('dir') == 'up' else '向下'
+                    oplog('用户滚轮', True, arg='滚轮%s (%s,%s)' % (sd, e.get('x'), e.get('y')), msg=('窗口: ' + w) if w else '')
+                elif k == 'key':
+                    ks = str(e.get('key') or '')
+                    mods = [str(x).replace('_L', '').replace('_R', '') for x in (e.get('mods') or []) if x]
+                    now = time.time()
+                    printable = len(ks) == 1 and not mods
+                    if printable and OPREC_KEYBUF.get('buf') and (now - OPREC_KEYBUF.get('t', 0) < 2.0) and (OPREC_KEYBUF.get('w') == w):
+                        OPREC_KEYBUF['buf'] += ks
+                        OPREC_KEYBUF['t'] = now
+                    else:
+                        oprec_flush()
+                        if printable:
+                            OPREC_KEYBUF.update({'t': now, 'buf': ks, 'w': w})
+                        else:
+                            combo = '+'.join(mods + [ks]) if mods else ks
+                            oplog('用户按键', True, arg=('按键 ' + combo)[:160], msg=('窗口: ' + w) if w else '')
+    if OPREC_KEYBUF.get('buf') and (time.time() - OPREC_KEYBUF.get('t', 0) > 2.0):
+        oprec_flush()
+
+
+def oprec_loop():
+    while True:
+        time.sleep(1.0)
+        try:
+            oprec_tick()
+        except Exception as ex:
+            log('oprec: ' + repr(ex)[:160])
 
 
 # ---------------- v5.4.7：远端「另存为…」接管 ----------------
@@ -1659,6 +1934,7 @@ def stuck_close():
             break
         x, y, w, h = pick['rect']
         sh('xdotool mousemove %d %d; sleep 0.12; xdotool click 1' % (x + w // 2, y + h // 2), timeout=20)
+        oplog('微信点击', True, arg='坐标 (%d,%d)' % (x + w // 2, y + h // 2), msg='对话框按钮「' + str(pick.get('name') or '') + '」@' + str(st.get('title') or ''))
         time.sleep(0.7)
     st = dialog_state()
     return not (st.get('title') or st.get('exists'))
@@ -1712,6 +1988,7 @@ def bubble_save(x, y):
         cy = py + ph // 2
         log('bubble_save: click ' + str(pick.get('name')) + ' @' + str(cx) + ',' + str(cy))
         sh('xdotool mousemove %d %d; sleep 0.12; xdotool click 1' % (cx, cy), timeout=20)
+        oplog('微信点击', True, arg='坐标 (%d,%d)' % (cx, cy), msg='气泡菜单「' + str(pick.get('name') or '') + '」')
         wid = None
         title = ''
         for i in range(60):
@@ -1772,11 +2049,42 @@ def msgfile_find(name):
     return best
 
 
+WX_OP_LABEL = {'click': '微信点击', 'type': '微信输入', 'key': '微信按键', 'window': '微信窗口',
+               'scroll': '微信滚动', 'drag': '微信拖拽'}
+
+
+def _wx_arg(args):
+    try:
+        d = {}
+        for k, v in (args or {}).items():
+            d[k] = v[:60] if isinstance(v, str) else v
+        return json.dumps(d, ensure_ascii=False)[:140]
+    except Exception:
+        return str(args)[:140]
+
+
+def _wx_tool_oplog(name, args, ok, txt, ms=None, extra=''):
+    """v5.12.6：把一次对微信的 pelorus 操作落 oplog（只读的 look 不落）。"""
+    if str(name) == 'look':
+        return
+    op = WX_OP_LABEL.get(str(name), '微信操作')
+    a = ((extra + ' ') if extra else '') + _wx_arg(args)
+    m = ' '.join(str(txt or '').split())[:220]
+    try:
+        oplog(op, ok, arg=a[:160], msg=m, ms=ms)
+    except Exception:
+        pass
+
+
 def save_tool(name, args, timeout=60):
+    t0 = time.time()
     try:
         r = api_post('/api/pelorus/tool', {'name': name, 'arguments': args}, timeout=timeout)
-        return r.get('text') or ''
+        txt = r.get('text') or ''
+        _wx_tool_oplog(name, args, True, txt, int((time.time() - t0) * 1000))
+        return txt
     except Exception as ex:
+        _wx_tool_oplog(name, args, False, repr(ex), int((time.time() - t0) * 1000))
         return 'ERR ' + repr(ex)
 
 
@@ -1990,6 +2298,7 @@ def click_send_btn(wid, x, y, ww, hh):
     cy = y + hh - BTN_DY
     sh('wmctrl -i -a ' + wid + ' ; sleep 0.6', timeout=30)
     sh('xdotool mousemove ' + str(cx) + ' ' + str(cy) + ' click 1', timeout=30)
+    oplog('微信点击', True, arg='坐标 (%d,%d)' % (cx, cy), msg='微信「发送」按钮')
     return cx, cy
 
 
@@ -2012,12 +2321,15 @@ def wx_btn_ref(name_sub):
 
 
 def pelorus_click_ref(ref):
+    t0 = time.time()
     try:
         r = api_post('/api/pelorus/tool', {'name': 'click', 'arguments': {'ref': ref}}, timeout=30)
         log('pelorus click ' + str(ref) + ' -> ' + str(r)[:200])
+        _wx_tool_oplog('click', {'ref': ref}, True, (r or {}).get('text') or '', int((time.time() - t0) * 1000))
         return True
     except Exception as ex:
         log('pelorus click ' + str(ref) + ' failed: ' + repr(ex))
+        _wx_tool_oplog('click', {'ref': ref}, False, repr(ex), int((time.time() - t0) * 1000))
         return False
 
 
@@ -2034,6 +2346,7 @@ def open_send_dialog(wid, x, y, ww, hh):
         log('ref click on send-file button opened no dialog; fallback to coords')
     sh('wmctrl -i -a ' + wid + ' ; sleep 0.5', timeout=30)
     sh('xdotool mousemove ' + str(cx) + ' ' + str(cy) + ' click 1', timeout=30)
+    oplog('微信点击', True, arg='坐标 (%d,%d)' % (cx, cy), msg='「发送文件」按钮（坐标点击）')
     dlg = wait_dialog(6.0)
     return dlg, 'xy ' + str(cx) + ',' + str(cy)
 
@@ -3380,9 +3693,12 @@ def close_import_windows():
             log('lanmode: closed import window #' + str(wid) + ' via ' + ref)
         else:
             try:
-                api_post('/api/pelorus/tool', {'name': 'window', 'arguments': {'window': wid, 'action': 'close'}}, timeout=20)
-                n += 1
-                log('lanmode: closed import window #' + str(wid) + ' via window close')
+                txt = save_tool('window', {'window': wid, 'action': 'close'}, timeout=20)
+                if str(txt).startswith('ERR '):
+                    log('lanmode: close import window #' + str(wid) + ' failed: ' + str(txt)[:160])
+                else:
+                    n += 1
+                    log('lanmode: closed import window #' + str(wid) + ' via window close')
             except Exception as ex:
                 log('lanmode: close import window #' + str(wid) + ' failed: ' + repr(ex))
     return n
@@ -3450,6 +3766,8 @@ class H(BaseHTTPRequestHandler):
         """v5.10.3：把一次 HTTP 操作记进 oplog（OP_LABEL 里列出的真操作，带中文名）；
         v5.12.5（用户）：所有请求都记 —— 没列出的记 `GET /api/xxx`，页面轮询的接口 POLL_GAP 内同名只记一条。"""
         path = self.path.split("?")[0]
+        if path == "/api/clientlog":
+            return   # v5.12.8：页面状态自报，handler 里自己写一条「页面状态 · <ev>」
         lab = OP_LABEL.get((self.command, path))
         if not lab:
             if self.command in ("GET", "HEAD") and path in POLL_PATHS:
@@ -3742,7 +4060,7 @@ class H(BaseHTTPRequestHandler):
                     for w in wins:
                         if (w.get("app_id") or "").lower() == "wechat":
                             try:
-                                api_post("/api/pelorus/tool", {"name": "window", "arguments": {"window": w.get("id"), "action": "restore"}})
+                                save_tool("window", {"window": w.get("id"), "action": "restore"})
                             except Exception:
                                 pass
                             break
@@ -4010,6 +4328,19 @@ class H(BaseHTTPRequestHandler):
                 self._send(200 if ok else 502, {"ok": bool(ok), "name": name,
                                                 "reason": "" if ok else (jb.get("msg") or ""),
                                                 "job": jb})
+            elif p == "/api/clientlog":
+                # v5.12.8（2026-12-26 用户）：页面状态自报（fnos-drop.js 自检：页面状态变化 / 卡住 / 报错）
+                #   body JSON: {ev, rs, app, vid, sl, ws, err, ...} → oplog「页面状态 · <ev>」
+                try:
+                    info = json.loads(body.decode("utf-8", "replace") or "{}")
+                except Exception:
+                    info = {}
+                if isinstance(info, dict):
+                    ev = str(info.get("ev") or "")[:16]
+                    arg = str(info.get("ti") or info.get("arg") or "")[:120]
+                    detail = json.dumps({k: v for k, v in info.items() if k not in ("ev", "ti")}, ensure_ascii=False)
+                    oplog("页面状态 · " + ev if ev else "页面状态", True, arg, detail[:290])
+                self._send(200, {"ok": True})
             elif p == "/api/clip/probe":
                 try:
                     info = json.loads(body.decode("utf-8", "replace") or "{}")
@@ -4129,6 +4460,7 @@ def main():
     threading.Thread(target=sweep_loop, daemon=True).start()
     threading.Thread(target=lanmode_watch, daemon=True).start()
     threading.Thread(target=winwatch_loop, daemon=True).start()
+    threading.Thread(target=oprec_loop, daemon=True).start()
     srv = ThreadingHTTPServer(("0.0.0.0", PORT), H)
     srv.daemon_threads = True
     srv.serve_forever()
