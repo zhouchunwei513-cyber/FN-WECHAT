@@ -155,10 +155,20 @@ def main():
         return 0
 
     x = _load_x11()
-    dpy = x.XOpenDisplay(DISPLAY.encode())
-    if not dpy:
-        log("XOpenDisplay(%s) failed" % DISPLAY)
-        return 1
+    # v5.12.11：start_fit 在 container 刚起来时立刻 docker exec 本脚本，Xvfb :20 往往还没就绪，
+    # 之前一次 XOpenDisplay 失败就 return 1 → 这一整轮运行里右上角 4 个按钮的盾全缺
+    # （winlock.log 11:13:57 / 15:00:09 / 21:58:48 三条 failed 全是刚重启完）。
+    # 改成最多重试 300 秒（每秒一次）。
+    dpy = None
+    deadline = time.time() + 300
+    while True:
+        dpy = x.XOpenDisplay(DISPLAY.encode())
+        if dpy:
+            break
+        if time.time() >= deadline:
+            log("XOpenDisplay(%s) failed after 300s retry" % DISPLAY)
+            return 1
+        time.sleep(1)
 
     # Xlib 默认错误处理会直接 exit，这里全部忽略（窗口随时可能被销毁）
     ERRPROTO = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)

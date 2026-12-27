@@ -1,3 +1,20 @@
+## v5.12.11（2026-12-26）
+
+- **修 winlock 启动竞态**（用户 22:33「全修」①）：`app/vm/winlock.py` 的 `XOpenDisplay(":20")` 失败后不再 `return 1` 退出，改为最多重试 300 秒（每秒 1 次）—— 原来容器刚起 Xvfb :20 还没就绪，winlock 一失败就退出，这一整轮「锁住微信主窗右上角 4 个按钮」的盾就没了（winlock.log 11:13:57 / 15:00:09 / 21:58:48 三次 `XOpenDisplay(:20) failed`）。
+- **js-err 采证增强**（「全修」③）：`app/vm/webroot/fnos-drop.js` 的 `window error` 监听补 `colno` + `error.stack`（页面偶发 `Uncaught SyntaxError: missing ) after argument list @https://<nas>:6081/`，先补采证再定位）。
+- `index.html`：`?v=5.5.12` → `?v=5.5.13`；manifest 5.12.10 → 5.12.11。webroot + winlock.py 热更新。
+
+## v5.12.12（2026-12-26）
+
+- **增强日志：js-err 采证**（用户 23:04「没修的问题你通过增强日志来实现，便于我在微信助手里导出日志让你分析后找出问题源头」）
+  - 背景：页面偶发 `Uncaught SyntaxError: missing ) after argument list @https://<nas>:6081/`（ln=1），原来只记 message+文件，没有列号/堆栈/脚本清单，无法定位。
+  - `app/vm/webroot/fnos-drop.js` 页面状态自检 IIFE：
+    - error 监听（捕获阶段）补 `colno`、`error.name`、`error.stack`；报错当刻 `send('jserr')`，快照带 `jd` 字段（msg/nm/file/ln/col/st）。
+    - 新增一次性 hook（`window.__wxHook12`）：`Document.prototype.createElement`（只记 script）、`HTMLScriptElement.prototype.src` setter、`Element.prototype.setAttribute`（on* / srcdoc / script src / javascript:）、`window.eval`、`window.Function`、`Document.prototype.write` —— 命中写 `hookTail`（≤8 条）。
+    - `jsv12()` 采证：`sc`=document.scripts 前 16 条（src|type|textLength）；`rr`=performance resource 脚本条目后 12 条（name|duration）；`hk`=hookTail 后 8 条。
+  - `app/sidecar/wxsidecar.py`：`/api/clientlog` 收到 `ev == "jserr"` 时，把完整 detail 另写一行 `sidecar.log`（`js-err {...}` ≤1800 字；oplog 里仍是 290 字截断版）。
+  - `index.html`：`?v=5.5.13` → `?v=5.5.14`；manifest 5.12.11 → 5.12.12。webroot + 侧车热更新。
+
 ## v5.12.10（2026-12-26）
 
 - **导出运行日志新增 NAS 端应用日志**（用户 17:51「watch.log / sidecar.log 是 NAS 微信的日志吗，能做到微信助手的操作日志里导出吗」）

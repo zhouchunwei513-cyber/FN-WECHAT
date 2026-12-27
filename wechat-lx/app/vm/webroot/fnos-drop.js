@@ -2313,7 +2313,9 @@
     } catch (_) {}
     try {
       window.addEventListener('error', function (e) {
-        __rlPush('js-err', { msg: String((e && e.message) || '').slice(0, 200), src: String((e && e.filename) || '').slice(-60), ln: (e && e.lineno) || 0 });
+        var __st = '';
+        try { __st = String((e && e.error && e.error.stack) || '').slice(0, 300); } catch (_) {}
+        __rlPush('js-err', { msg: String((e && e.message) || '').slice(0, 200), src: String((e && e.filename) || '').slice(-60), ln: (e && e.lineno) || 0, col: (e && e.colno) || 0, st: __st });
       });
     } catch (_) {}
   })();
@@ -2516,8 +2518,80 @@
         window.WebSocket = WP;
       }
     } catch (_) {}
+    var errDetail = null, hookTail = [];
+    // ---- v5.12.12（用户 23:04「没修的问题通过增强日志来实现」）：js-err 采证增强 ----
+    // 页面偶发 Uncaught SyntaxError: missing ) after argument list @<页面URL> ln 1，没有列号/来源。
+    // 这里把「脚本清单 / 脚本资源 / 动态脚本·eval·setAttribute(on*) 痕迹」在报错当刻一起送出。
     try {
-      window.addEventListener('error', function (e) { pushTail(errTail, 'error ' + String((e && e.message) || (e && e.type) || '') + ' @' + String((e && e.filename) || '').slice(-40)); }, true);
+      if (!window.__wxHook12) {
+        window.__wxHook12 = 1;
+        try {
+          var _ce12 = Document.prototype.createElement;
+          Document.prototype.createElement = function (t) {
+            try { if (String(t).toLowerCase() === 'script') pushTail(hookTail, 'createElement(script)'); } catch (_) {}
+            return _ce12.apply(this, arguments);
+          };
+        } catch (_) {}
+        try {
+          var _sd12 = Object.getOwnPropertyDescriptor(HTMLScriptElement.prototype, 'src');
+          if (_sd12 && _sd12.set) Object.defineProperty(HTMLScriptElement.prototype, 'src', {
+            configurable: true, enumerable: _sd12.enumerable, get: _sd12.get,
+            set: function (v) { try { pushTail(hookTail, 'script.src=' + String(v).slice(0, 90)); } catch (_) {} return _sd12.set.call(this, v); }
+          });
+        } catch (_) {}
+        try {
+          var _sa12 = Element.prototype.setAttribute;
+          Element.prototype.setAttribute = function (n, v) {
+            try {
+              var nl12 = String(n).toLowerCase();
+              if (nl12.slice(0, 2) === 'on' || nl12 === 'srcdoc' || (nl12 === 'src' && String(this.tagName || '').toLowerCase() === 'script') || /^javascript:/i.test(String(v))) {
+                pushTail(hookTail, 'setAttribute ' + nl12 + ' <' + String(this.tagName || '').toLowerCase() + '> ' + String(v).slice(0, 70));
+              }
+            } catch (_) {}
+            return _sa12.apply(this, arguments);
+          };
+        } catch (_) {}
+        try { var _ev12 = window.eval; window.eval = function (s) { try { pushTail(hookTail, 'eval ' + String(s).slice(0, 90)); } catch (_) {} return _ev12.apply(this, arguments); }; } catch (_) {}
+        try { var _fn12 = window.Function; window.Function = function () { try { pushTail(hookTail, 'Function ' + String(arguments[arguments.length - 1]).slice(0, 80)); } catch (_) {} return _fn12.apply(null, arguments); }; } catch (_) {}
+        try { var _dw12 = Document.prototype.write; Document.prototype.write = function () { try { pushTail(hookTail, 'document.write ' + String(arguments[0] || '').slice(0, 80)); } catch (_) {} return _dw12.apply(this, arguments); }; } catch (_) {}
+      }
+    } catch (_) {}
+    function jsv12() {
+      var o = {};
+      try {
+        var ss = document.scripts || [], a = [];
+        for (var i = 0; i < ss.length && i < 16; i++) {
+          var s = ss[i];
+          a.push(String(s.src || '(inline)').replace(/^https?:\/\/[^\/]+/, '').slice(0, 90) + '|' + String(s.type || '').slice(0, 16) + '|' + String((s.textContent || '').length));
+        }
+        o.sc = a;
+      } catch (_) {}
+      try {
+        var rr = performance.getEntriesByType('resource') || [], b = [];
+        for (var j = 0; j < rr.length; j++) {
+          var r = rr[j];
+          if (r.initiatorType === 'script' || /\.js(\?|$)/.test(String(r.name || ''))) b.push(String(r.name).replace(/^https?:\/\/[^\/]+/, '').slice(0, 80) + '|' + Math.round(r.duration || 0));
+        }
+        o.rr = b.slice(-12);
+      } catch (_) {}
+      try { o.hk = hookTail.slice(-8); } catch (_) {}
+      return o;
+    }
+    try {
+      window.addEventListener('error', function (e) {
+        var m12 = String((e && e.message) || (e && e.type) || '');
+        var fn12 = String((e && e.filename) || '');
+        var ln12 = (e && e.lineno) || 0, col12 = (e && e.colno) || 0;
+        pushTail(errTail, 'error ' + m12 + ' @' + fn12.slice(-40) + ':' + ln12 + ':' + col12);
+        try {
+          var st12 = '';
+          try { st12 = String((e && e.error && e.error.stack) || '').slice(0, 300); } catch (_) {}
+          errDetail = { msg: m12.slice(0, 200), nm: String((e && e.error && e.error.name) || ''), file: fn12.slice(0, 120), ln: ln12, col: col12, st: st12 };
+          var j12 = jsv12();
+          for (var k12 in j12) errDetail[k12] = j12[k12];
+          send('jserr');
+        } catch (_) {}
+      }, true);
       window.addEventListener('unhandledrejection', function (e) { pushTail(errTail, 'reject ' + String((e && e.reason) || '')); });
       var ce = console.error;
       console.error = function () { try { pushTail(errTail, 'console.error ' + Array.prototype.join.call(arguments, ' ')); } catch (_) {} return ce.apply(console, arguments); };
@@ -2528,11 +2602,13 @@
       var lg = (window.selkiesLogs && window.selkiesLogs.log) || [];
       var kd = [];
       try { if (app) for (var i = 0; i < app.children.length && i < 5; i++) { var c = app.children[i]; kd.push((c.tagName || '') + '#' + (c.id || '') + '.' + String(c.className || '').slice(0, 24)); } } catch (_) {}
-      return { ev: ev, ti: String(document.title || '').slice(0, 40), rs: document.readyState, hd: document.hidden ? 1 : 0,
+      var o12 = { ev: ev, ti: String(document.title || '').slice(0, 40), rs: document.readyState, hd: document.hidden ? 1 : 0,
         app: app ? app.children.length : -1, kd: kd,
         vid: v ? [v.videoWidth || 0, v.videoHeight || 0, v.readyState, v.paused ? 1 : 0, Math.round(v.currentTime || 0)] : null,
         sl: lg.length ? String(lg[lg.length - 1]).slice(0, 110) : '', ws: wsTail.slice(-3), err: errTail.slice(-2),
         up: Math.round((Date.now() - T0) / 1000) };
+      if (ev === 'jserr' && errDetail) o12.jd = errDetail;
+      return o12;
     }
     function send(ev) {
       try {

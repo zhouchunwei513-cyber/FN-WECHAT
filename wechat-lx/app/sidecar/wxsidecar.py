@@ -4369,6 +4369,10 @@ class H(BaseHTTPRequestHandler):
                     ev = str(info.get("ev") or "")[:16]
                     arg = str(info.get("ti") or info.get("arg") or "")[:120]
                     detail = json.dumps({k: v for k, v in info.items() if k not in ("ev", "ti")}, ensure_ascii=False)
+                    # v5.12.12（用户 23:04「没修的问题通过增强日志来实现」）：js-err 详细采证单独写一行 sidecar.log
+                    # （oplog 的 msg 只收 300 字，装不下 sc/rr/hk；导出 [5] 段带 sidecar.log 尾部）
+                    if ev == "jserr":
+                        log("js-err " + detail[:1800])
                     oplog("页面状态 · " + ev if ev else "页面状态", True, arg, detail[:290])
                 self._send(200, {"ok": True})
             elif p == "/api/clip/probe":
