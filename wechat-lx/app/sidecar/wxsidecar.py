@@ -29,6 +29,9 @@ PICK = {'pending': False, 'ts': 0.0, 'sending': False}
 # 时单次从 15 秒拖到 60 秒且频频失败 → 这里排队，一次只送一个；后到的把 wait 计数记下来。
 SEND_LOCK = threading.Lock()
 SEND_Q = {'wait': 0}
+# v5.12.20：最近一次 /api/send 失败是否「可以安全自动重试」——
+# 只有「对话框都没打开」这类肯定没碰过微信的失败才允许客户端重试，避免重试再挂一份（2026-12-28 重复挂到输入框）
+SEND_LAST = {'retry': True}
 # 下行文件桥：微信收到的文件会落在 <data>/xwechat_files/<wxid>/msg/file/<YYYY-MM>/
 # 侧车把它们排进交接队列，客户端每 2 秒拉 /api/handoff 下载到本机「下载\微信助手」
 HOFF = {'queue': [], 'seen': {}, 'uploads': {}, 'seq': 0}
@@ -93,6 +96,7 @@ POLL_PATHS = {
     '/api/send/job', '/api/drop/job', '/health', '/api/nas/log', '/api/winlock/log',
     # 2026-12-25 20:07 实测：辅助客户端高频轮询（不加会淹掉操作记录）
     '/api/shot/poll', '/api/clip/text', '/api/events',
+    '/api/msgwatch',
 }
 POLL_GAP = 120.0
 POLL_LAST = {}
@@ -583,7 +587,7 @@ def atspi_dlg_digest():
     _rc, out, _e = sh('md5sum /tmp/wx_atspi_dlg.py 2>/dev/null', timeout=20)
     if ((out or '').strip().split(' ') or [''])[0] == want:
         return True
-    tmp = '/tmp/wx_atspi_dlg.tmp'
+    tmp = '/tmp/wx_atspi_dlg.%d.tmp' % os.getpid()
     try:
         with open(tmp, 'w') as f:
             f.write(ATSPI_DLG_PY.rstrip())
@@ -670,6 +674,60 @@ def wx_dialog_probe(w):
 
 
 WW_SEEN = {'map': {}, 'ready': False, 'ticks': 0, 'last_err': ''}
+WW_GUARD = {'busy': False}
+
+
+def ww_focus_guard():
+    """v5.12.24：微信「转发」时冒出的空窗 wechat 会抢焦点、把「微信发送给」对话框顶到底下（看着像卡死）。
+    发现焦点在 wechat 而对话框还在 → 把焦点还给「微信发送给」。最多盯 40 秒。"""
+    try:
+        WW_GUARD['busy'] = True
+        for i in range(40):
+            rc, out, _e = sh('f=$(xdotool getwindowfocus getwindowname 2>/dev/null); '
+                             'd=$(xdotool search --name "^微信发送给$" 2>/dev/null | head -1); '
+                             '[ -z "$d" ] && echo DLG_GONE && exit 0; '
+                             'if [ "$f" = "wechat" ]; then wmctrl -i -a $(printf "0x%08x" $d); echo FIXED; fi',
+                             timeout=15)
+            o = (out or '').strip()
+            if 'DLG_GONE' in o:
+                break
+            if 'FIXED' in o:
+                oplog('修复焦点', True, arg='微信发送给', msg='焦点被 wechat 空窗抢走 → 已切回对话框')
+            time.sleep(1.0)
+    except Exception as ex:
+        log('focus guard err ' + repr(ex))
+    finally:
+        WW_GUARD['busy'] = False
+
+
+WW_HANG = {'busy': False}
+
+
+def xwin_props_by_name(name):
+    """v5.12.23：新窗 X 属性（WM_NAME/_NET_WM_NAME/TRANSIENT_FOR/TYPE/STATE/CLASS）—— 卡死排查用。"""
+    cmd = ("for w in $(xdotool search --onlyvisible --name '^%s$' 2>/dev/null); do echo \"## $w\"; "
+           "xprop -id $w WM_NAME _NET_WM_NAME WM_TRANSIENT_FOR _NET_WM_WINDOW_TYPE _NET_WM_STATE WM_CLASS "
+           "2>/dev/null | tr '\\n' ' '; echo; done") % name
+    rc, out, _e = sh(cmd, timeout=15)
+    return (out or '').strip()[:600]
+
+
+def hang_watch_loop(title):
+    """v5.12.23：疑卡死采样 —— 出现「微信发送给」等弹窗后 90 秒，每 3 秒往 sidecar.log 记一条快照
+    （X 焦点窗口 + wechat 线程 top5），不写 oplog 免得刷屏。"""
+    try:
+        WW_HANG['busy'] = True
+        for i in range(30):
+            rc, out, _e = sh('xdotool getwindowfocus; xdotool getwindowfocus getwindowname; '
+                             'top -b -n 1 -H -p $(pgrep -x wechat | head -1) | sed -n 7,12p', timeout=15)
+            log('hang[%s]: #%d %s' % (title, i, (out or '')[:360].replace('\n', ' | ')))
+            time.sleep(3.0)
+    except Exception as ex:
+        log('hang: err ' + repr(ex))
+    finally:
+        WW_HANG['busy'] = False
+
+
 WW_SKIP_TITLES = ('微信', 'WeChat', '设置')
 
 
@@ -705,6 +763,15 @@ def winwatch_tick():
                 dup = sum(1 for x in cur.values() if str(x.get('title') or '') == t) > 1
                 if (w.get('app_id') or '').lower() == 'wechat' and (t not in WW_SKIP_TITLES or dup):
                     threading.Thread(target=wx_dialog_probe, args=(w,), daemon=True).start()
+                if (w.get('app_id') or '').lower() == 'wechat':
+                    try:
+                        log('winopen.xprops: ' + xwin_props_by_name(t))
+                    except Exception as ex:
+                        log('winopen.xprops err ' + repr(ex))
+                    if t in ('微信发送给', 'wechat', '转发') and not WW_HANG['busy']:
+                        threading.Thread(target=hang_watch_loop, args=(t,), daemon=True).start()
+                    if t == '微信发送给' and not WW_GUARD['busy']:
+                        threading.Thread(target=ww_focus_guard, daemon=True).start()
                 continue
             pw = old[k]
             if bool(w.get('focused')) and not bool(pw.get('focused')):
@@ -2609,6 +2676,7 @@ def watch_wx_upload(name, gen, base_cnt=0):
 
 
 def _send_file(name):
+    SEND_LAST['retry'] = True
     path = '/config/Desktop/' + name
     UPLOAD_WATCH['gen'] += 1
     set_job(stage='send', pct=8, msg='正在定位微信窗口', ok=None, name=name, step='start ' + name)
@@ -2641,6 +2709,8 @@ def _send_file(name):
     if dlg is None:
         set_job(stage='fail', pct=0, msg='没能打开选择文件对话框（微信可能不在前台）', ok=False, step='no dialog')
         return False
+    # v5.12.20：对话框已打开（可能已填过路径 / 已关掉）→ 失败后不能自动重试，否则可能再挂一份
+    SEND_LAST['retry'] = False
     attached = False
     modes = ['ref', 'paste', 'type']
     # v5.11.2：pelorus 无障碍 type(ref) 会把中文丢掉（实测「测试-发送流程-5111.txt」→「测试--5111.txt」，
@@ -2779,7 +2849,7 @@ UPLOAD_MEM_MAX = int(os.environ.get('WX_UPLOAD_MEM_MAX', str(8 * 1024 * 1024)))
 RELAY_BIG_MB = int(os.environ.get('WX_RELAY_BIG_MB', '20'))
 # v5.10.1：微信硬上限：单文件 >1G 选进对话框回车后弹「无法发送超过1G的文件」，消息不发出去
 WECHAT_MAX_FILE = int(os.environ.get('WX_WECHAT_MAX_FILE', str(1024 * 1024 * 1024)))
-TRANSFER_MAX = int(os.environ.get('WX_TRANSFER_MAX', '200'))
+TRANSFER_MAX = int(os.environ.get('WX_TRANSFER_MAX', '50'))   # v5.12.16 DEL-04：传输历史自动保留最近 50 条
 TRANSFER_SEQ = 0
 CLIP_LOCK = threading.Lock()
 CLIPWATCH_ENABLED = os.environ.get('WX_CLIPWATCH', '1').lower() in ('1', 'true', 'yes', 'on')
@@ -3172,6 +3242,12 @@ def transfers_read():
         rec.setdefault('status', 'done')
         rec.setdefault('pct', 100)
         items.append(rec)
+    # v5.12.16 DEL-04：传输历史自动管理——7 天过期（配合 TRANSFER_MAX=50，满了自动滚动，无手动管理）
+    try:
+        _cut = time.time() - 7 * 86400
+        items = [it for it in items if (not it.get('ts')) or float(it.get('ts') or 0) >= _cut]
+    except Exception:
+        pass
     items = items[-TRANSFER_MAX:]
     items.reverse()
     return items
@@ -3757,6 +3833,114 @@ def lanmode_watch():
             log('lanmode_watch: ' + repr(ex))
 
 
+
+# ===== v5.13 FR-N：新消息监听（atspi 会话列表变化 → /api/msgwatch 长轮询）=====
+MSG_SCRIPT = r"""import os, json
+os.environ.setdefault("DISPLAY", ":20")
+import gi
+gi.require_version("Atspi", "2.0")
+from gi.repository import Atspi
+Atspi.init()
+d = Atspi.get_desktop(0)
+out = []
+def walk(n, depth):
+    try:
+        role = n.get_role_name()
+    except Exception:
+        return
+    if role == "list item" and depth == 15:
+        try:
+            nm = n.get_name() or ""
+            c = n.get_component()
+            r = c.get_extents(Atspi.CoordType.SCREEN)
+            if r.width > 0 and r.height > 0:
+                lines = [x.strip() for x in nm.split("\n") if x.strip()]
+                if lines:
+                    try:
+                        _sel = bool(n.get_state_set().contains(Atspi.StateType.SELECTED))
+                    except Exception:
+                        _sel = False
+                    out.append({"name": lines[0], "lines": lines[1:6], "sel": _sel})
+        except Exception:
+            pass
+    try:
+        cnt = n.get_child_count()
+    except Exception:
+        cnt = 0
+    if depth < 18:
+        for i in range(min(cnt, 200)):
+            ch = n.get_child_at_index(i)
+            if ch is not None:
+                walk(ch, depth + 1)
+for i in range(d.get_child_count()):
+    app = d.get_child_at_index(i)
+    try:
+        an = app.get_name() or ""
+    except Exception:
+        an = ""
+    if "wechat" in an.lower():
+        for j in range(app.get_child_count()):
+            w = app.get_child_at_index(j)
+            if w is not None:
+                walk(w, 0)
+cur = ""
+for _it in out:
+    if _it.pop("sel", False):
+        cur = _it.get("name") or ""
+print(json.dumps({"ok": True, "items": out, "cur": cur}, ensure_ascii=False))
+"""
+MSGWATCH = {"seq": 0, "events": [], "items": [], "prev": None, "ts": 0, "err": "", "ok": False}
+MSG_LOCK = threading.Lock()
+
+
+def msgwatch_probe():
+    try:
+        p = subprocess.run(["docker", "exec", "-i", CONTAINER, "python3", "-"], input=MSG_SCRIPT,
+                           capture_output=True, text=True, timeout=25)
+        lines = (p.stdout or "").strip().splitlines()
+        if not lines:
+            return None
+        return json.loads(lines[-1])
+    except Exception as ex:
+        MSGWATCH["err"] = repr(ex)[:160]
+        return None
+
+
+def msgwatch_loop():
+    while True:
+        try:
+            # v5.12.22：开关文件（排查用）——存在 /vol3/@appdata/wechat/msgwatch.off 时暂停 atspi 轮询
+            if os.path.exists('/vol3/@appdata/wechat/msgwatch.off'):
+                time.sleep(2.0)
+                continue
+            j = msgwatch_probe()
+            if j and isinstance(j.get("items"), list):
+                items = j.get("items") or []
+                sig = {(it.get("name") or ""): "|".join(it.get("lines") or []) for it in items}
+                with MSG_LOCK:
+                    prev = MSGWATCH["prev"]
+                    if prev is not None:
+                        for it in items:
+                            nm = it.get("name") or ""
+                            if prev.get(nm) != sig.get(nm):
+                                MSGWATCH["seq"] += 1
+                                MSGWATCH["events"].append({"seq": MSGWATCH["seq"], "name": nm,
+                                                           "lines": it.get("lines") or [], "ts": int(time.time())})
+                        if len(MSGWATCH["events"]) > 60:
+                            MSGWATCH["events"] = MSGWATCH["events"][-60:]
+                    MSGWATCH["prev"] = sig
+                    MSGWATCH["items"] = items
+                    MSGWATCH["cur"] = j.get("cur") or ""
+                    MSGWATCH["ts"] = int(time.time())
+                    MSGWATCH["ok"] = True
+                    MSGWATCH["err"] = ""
+            else:
+                MSGWATCH["ok"] = False
+        except Exception as ex:
+            MSGWATCH["err"] = repr(ex)[:160]
+        time.sleep(2.0)
+
+
 class H(BaseHTTPRequestHandler):
     server_version = "wxsidecar/5.4.0"
     protocol_version = "HTTP/1.1"
@@ -4011,8 +4195,55 @@ class H(BaseHTTPRequestHandler):
                         log("handoff: delivered " + it["name"] + " (" + str(len(raw)) + " bytes)")
                     except Exception as ex:
                         self._send(500, {"ok": False, "error": str(ex)})
+            elif p == "/api/msgwatch":
+                # v5.13 FR-N01：新消息事件（atspi 会话列表变化）长轮询（?seq=&wait=15）
+                _sq = qs_get(q, "seq")
+                try:
+                    _wait = float(qs_get(q, "wait") or 0)
+                except Exception:
+                    _wait = 0.0
+                try:
+                    _want = int(_sq) if _sq not in (None, "") else None
+                except Exception:
+                    _want = None
+                if _wait > 0:
+                    _dead = time.time() + min(_wait, 20.0)
+                    while time.time() < _dead:
+                        with MSG_LOCK:
+                            cur = MSGWATCH["seq"]
+                        if _want is None or cur != _want:
+                            break
+                        time.sleep(0.15)
+                with MSG_LOCK:
+                    seq = MSGWATCH["seq"]
+                    since = _want if _want is not None else seq
+                    evs = [e for e in MSGWATCH["events"] if e["seq"] > since]
+                    self._send(200, {"ok": True, "seq": seq, "events": evs, "items": MSGWATCH["items"],
+                                     "cur": MSGWATCH.get("cur", ""),
+                                     "watch": MSGWATCH["ok"], "err": MSGWATCH["err"], "ts": MSGWATCH["ts"]})
             elif p in ("/api/clip/state", "/api/clip/meta"):
                 st = clip_state()
+                # v5.13 SIM-02：长轮询 —— 客户端带 ?seq=<上次 seq>&wait=<秒> 时，
+                # 若 seq 没变就最多等 wait 秒（每 0.15s 看一次），一变立刻返回，减少空转轮询
+                if p == "/api/clip/state":
+                    _wait = 0.0
+                    _sq = qs_get(q, "seq")
+                    try:
+                        _wait = float(qs_get(q, "wait") or 0)
+                    except Exception:
+                        _wait = 0.0
+                    if _wait > 0 and _sq not in (None, ""):
+                        try:
+                            _want = int(_sq)
+                        except Exception:
+                            _want = None
+                        if _want is not None and int(st.get("seq") or 0) == _want:
+                            _dead = time.time() + min(_wait, 20.0)
+                            while time.time() < _dead:
+                                time.sleep(0.15)
+                                st = clip_state()
+                                if int(st.get("seq") or 0) != _want:
+                                    break
                 if p == "/api/clip/meta":
                     # v5.3 旧前端只认顶层 hash；顺手带上，兼容图片轮询降级
                     self._send(200, {"ok": True, "hash": st.get("hash") or "", "kind": st.get("kind") or "none",
@@ -4357,6 +4588,7 @@ class H(BaseHTTPRequestHandler):
                 # 不再把「侧车内部没成功」误报成「微信容器未运行（HTTP 502）」
                 self._send(200 if ok else 502, {"ok": bool(ok), "name": name,
                                                 "reason": "" if ok else (jb.get("msg") or ""),
+                                                "retry": bool(SEND_LAST.get("retry", True)),
                                                 "job": jb})
             elif p == "/api/clientlog":
                 # v5.12.8（2026-12-26 用户）：页面状态自报（fnos-drop.js 自检：页面状态变化 / 卡住 / 报错）
@@ -4495,6 +4727,7 @@ def main():
     threading.Thread(target=lanmode_watch, daemon=True).start()
     threading.Thread(target=winwatch_loop, daemon=True).start()
     threading.Thread(target=oprec_loop, daemon=True).start()
+    threading.Thread(target=msgwatch_loop, daemon=True).start()
     srv = ThreadingHTTPServer(("0.0.0.0", PORT), H)
     srv.daemon_threads = True
     srv.serve_forever()

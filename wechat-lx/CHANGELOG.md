@@ -1,3 +1,104 @@
+## v5.12.24（2026-12-29）
+
+用户 10:10「微信卡死」/ 10:18「一点转发文件就卡死」——根因找到并修复
+
+- **根因**：点「转发」后 WeChat 先弹「微信发送给」对话框（722x562），约 4 秒后又自己冒出一个空窗 `wechat`（972x540@0,30，WM_NAME 空、_NET_WM_NAME='wechat'）**抢走焦点** —— 之后所有点击/按键都打进这个空窗，看起来像微信卡死。实测 `wmctrl -i -a 微信发送给` 把焦点切回对话框后按 Esc 对话框正常关闭（进程没卡）。卡死期间线程 CPU 有起伏、非死循环。
+- **修**：wxsidecar.py 新增 `ww_focus_guard()` —— winwatch 发现「微信发送给」打开后 40 秒内每秒查 `xdotool getwindowfocus`：焦点落在 `wechat` 空窗而对话框还在 → `wmctrl -i -a` 把焦点切回「微信发送给」，记 oplog「修复焦点」。
+- manifest 5.12.21 → 5.12.24；PAGE_VERSION → 5.12.24；index `?v=5.5.22`。
+
+## v5.12.23（2026-12-29）
+
+卡死排查的日志增强
+
+- 修「微信弹框」AT-SPI 读不到（rc=2）：`/tmp/wx_atspi_dlg.tmp` 属主是 fn-deepseek-harness，root 也覆盖不了（fs.protected_regular）→ 临时文件改用 `/tmp/wx_atspi_dlg.<pid>.tmp`，弹框文案/按钮可读了。
+- 每个新窗自动记 xprop（WM_NAME / _NET_WM_NAME / WM_TRANSIENT_FOR / _NET_WM_WINDOW_TYPE / _NET_WM_STATE / WM_CLASS）→ sidecar.log `winopen.xprops: …`。
+- 出现「微信发送给」/`wechat` 窗后 90 秒内每 3 秒采样（X 焦点窗口 + wechat 进程线程 top5 CPU）→ sidecar.log `hang[…]`。
+- `msgwatch_loop` 增开关文件 `/vol3/@appdata/wechat/msgwatch.off`（存在即暂停 atspi 消息轮询，排查用；已确认卡死与 atspi 轮询无关）。
+
+## v5.12.21（2026-12-28）
+
+用户 14:49「进度提示条停留时间太长 … 1.跟操作同步 2.停留时间不能过长，操作已经完成了得等很长时间进度条才最终消失」——只改 webroot（fnos-drop.js + index.html），无 sidecar/客户端改动。
+
+- 去掉 v5.10.2 的 `watchWxUpload`（挂进输入框后还显示「已放入输入框，按回车发送 ✓」120s 并轮询 /api/send/job 30 分钟等「微信自己上传」）。
+- 新增 `watchSendJob(name,cid,retry)`：上传完成进入「正在送入微信…」后每 600ms 读 `/api/send/job` 的 `msg`/`pct`，把真实阶段显示出来（正在定位微信窗口 → 正在打开发送文件对话框 → 对话框已打开，正在填入路径 → 文件已挂到输入框 …），文案不变时不重绘（ttl 20s 兜底）。
+- 新增 `sendDoneCard(cid,name)`：send/sent 到达（＝挂进输入框、操作完成）→ 成功卡「已放入输入框，按回车发送 ✓」**2.2s 后收卡**（progDone ttl 2200）。
+- drop（拖入）与 pickq（选文件）两条兜底链同样改为 watchSendJob + sendDoneCard。
+- `PAGE_VERSION` 5.12.19 → 5.12.21；`index.html` `?v=5.5.20` → `5.5.21`；manifest 5.12.20 → 5.12.21。
+
+## v5.12.20（2026-12-28）
+
+用户 14:28「从本地电脑复制文件会触发好几次的挂到输入框」——重复挂的根因修复（配套 fnos-desktop 5.4.76）
+
+- `_send_file` 新增 `SEND_LAST['retry']`：入口置 True；**对话框打开过**（`dlg is not None`）之后置 False —— 这种失败可能文件已经挂上，不能让客户端自动重试。
+- `/api/send` 502 响应新增 `"retry": bool(SEND_LAST['retry'])`（默认 True 兼容旧客户端）。
+- 客户端 `sendFiles` 只在 `retry !== false` 时做 5xx 重试。
+- manifest 5.12.19 → 5.12.20。仅 sidecar 热更新。
+
+## v5.12.19（2026-12-28）
+
+用户 14:18「验收和测试我来做，你其他未作的做了」——v2 剩余功能缺口（配套 fnos-desktop 5.4.75）
+
+- **FR-N05**：`MSG_SCRIPT` 给每个 list item 标 `sel`（atspi `StateType.SELECTED`），输出 `cur`=当前会话名；`MSGWATCH["cur"]`；`/api/msgwatch` 响应加 `"cur"`。
+- **FR-N09**：`fnos-drop.js` 面板加 `msgWarn` 提示条（黄色「消息提示不可用（新消息提示通道断开）」），每 30s 调 `/api/msgwatch?wait=0` 看 `watch`，false 时显示。
+- **AC-D04**：`wxh-fab` 悬浮球默认隐藏（改由托盘菜单「打开微信助手面板」触发点击 `wxh-fab`）。
+- `PAGE_VERSION` → 5.12.19；`index.html` `?v=5.5.20`；manifest 5.12.19。webroot + sidecar 热更新。
+
+## v5.12.18（2026-12-28）
+
+用户 14:14「只想恢复中转目录设置」——只保留「中转目录设置」可见，撤回刚才多恢复的两个按钮：
+
+- 去掉「从微信同步到本机」按钮（`bSync`，回到 v5.12.16 DEL-03 状态）。
+- 去掉「NAS 版微信助手」入口（`bNas`，回到 DEL-06 状态）。
+- 保留：tab 名「中转设置」+ 撤回 HIDE-01 的折叠（中转目录 / 容量 / 清理 / 本机中转目录等配置平铺可见）。
+- `PAGE_VERSION` → 5.12.18；`index.html` `?v=5.5.19`；manifest 5.12.18。仅 webroot 热更新。
+
+## v5.12.17（2026-12-28）
+
+用户 14:06「将中转设置恢复过来」——撤回上一批的界面删改：
+
+- 恢复 tab 名「中转设置」（v5.12.13 改成了「设置」）。
+- 撤回 HIDE-01：「高级设置 ▾」折叠去掉，中转目录 / 容量 / 清理 / 本机中转目录等配置项直接平铺显示（`advWrap.appendChild` → `setWrap.appendChild`）。
+- 恢复「从微信同步到本机」按钮（`bSync`，v5.12.16 DEL-03 删的）。
+- 恢复「NAS 版微信助手」入口（`bNas`，v5.12.16 DEL-06 删的）。
+- `PAGE_VERSION` 5.12.14 → 5.12.17；`index.html` `?v=5.5.17` → `5.5.18`；manifest 5.12.16 → 5.12.17。
+- 仅 webroot 热更新（未重打 FPK、未推 GitHub）。
+
+## v5.12.16（2026-12-28）
+
+《减法需求书 v2.0》第三批 DEL（真实删除）
+
+- **DEL-03**：`fnos-drop.js` 设置页去掉「从微信同步到本机」按钮（`wechat:sync-in` IPC 保留为隐藏诊断命令）。
+- **DEL-05**：删掉面板顶部状态条 `wxh-status-strip`（桥状态 / 剪贴板模式 state·legacy / seq / 最近错误 不再展示，内部自动降级与恢复）；`refreshStatus()` 保留成空壳（找不到节点即返回）。
+- **DEL-06**：删掉设置页「NAS 版微信助手（中转服务器网页）」入口（`bNas` 按钮，wxrelay.html 页面文件仍在，仅去掉界面入口）。
+- **DEL-04**：`wxsidecar.py` 传输历史自动管理——`TRANSFER_MAX` 默认 200→**50**，且 `transfers_read()` 过滤 **7 天过期**（`ts < now-7d` 丢弃），满了自动滚动，无需手动清理。
+- `index.html` 资源版本 `?v=5.5.17`（fnos-drop.js 大小 133177→新）。
+- FR-N10 说明：Electron Windows 通知（Toast）本身不抢焦点、不打断拖拽/输入（默认行为，无需代码）。
+- 仅 webroot + sidecar 热更新（未重打 FPK、未推 GitHub）。
+
+## v5.12.15（2026-12-28）
+
+《减法需求书 v2.0》第二批 FR-N01~N07：**新消息事件源**
+
+- `wxsidecar.py` 新增 `msgwatch_loop` 后台线程：每 2s 在容器内用 atspi 读微信会话列表（list item @depth16，含会话名/预览/时间），与上一拍比对，有变化的会话 → 事件（`seq` 自增）。
+- 新增 `GET /api/msgwatch?seq=<n>&wait=15`：长轮询（最多等 20s），返回 `{ok, seq, events:[{seq,name,lines,ts}], items, watch, err, ts}`；首次对齐基线不补历史。
+- `'/api/msgwatch'` 加入 `POLL_PATHS`（不刷操作日志）。
+- 文件：`wxsidecar.py`、`manifest`、`CHANGELOG.md`。
+
+## v5.12.14（2026-12-28）
+
+- **操作日志恢复常显**（用户 12:14「将操作日志加回来」）：撤回 v5.12.13 的 HIDE-02 诊断模式门控 —— `fnos-drop.js` 去掉 `if (!diagOn()) TABS.oplog.style.display='none'`、`switchTab` 里 oplog 回退 history 的门控、`applyDiag()` 的显隐逻辑；标题栏版本号仅显示 `v5.12.14`（不再连点切换）。
+- `index.html`：`?v=5.5.15` → `?v=5.5.16`；manifest 5.12.13 → 5.12.14。仅 webroot 热更新。
+
+## v5.12.13（2026-12-28）
+
+《飞牛版微信-减法需求书 v2.0》第一批（用户 11:49「现在就开工，按你的建议来」）
+
+- **HIDE-01** 设置页的「中转目录」等配置收进「高级设置」折叠区（`advBtn` 高级设置 ▾，默认收起）；tab 名「中转设置」改「设置」。
+- **HIDE-02** 操作日志 tab 默认隐藏，仅「诊断模式」可见：标题栏新增版本号小字 `v5.12.13`，2 秒内连点 5 次切换诊断模式（localStorage `wxh-diag`）；`switchTab` 对 oplog 加诊断门控。
+- **HIDE-03 / SIM-01** 进度卡：`progShow` 首次显示延迟 300ms（`PROG_DELAY_MS`，1 秒内完成不闪卡）；`progDone` 无 force 且 elapsed<5000ms（`QUIET_MS`）→ 直接 `progHide` 静默（成功静默）；`progFail`/`toast` 传 `force:true` 立即显示。
+- **SIM-02** 剪贴板事件推送：`GET /api/clip/state?seq=<上次 seq>&wait=15` 长轮询（sidecar 每 0.15s 看一次 `clip_state()`，seq 变了立刻返回，最多等 20s）。
+- `index.html`：`?v=5.5.14` → `?v=5.5.15`；manifest 5.12.12 → 5.12.13。
+
 ## v5.12.11（2026-12-26）
 
 - **修 winlock 启动竞态**（用户 22:33「全修」①）：`app/vm/winlock.py` 的 `XOpenDisplay(":20")` 失败后不再 `return 1` 退出，改为最多重试 300 秒（每秒 1 次）—— 原来容器刚起 Xvfb :20 还没就绪，winlock 一失败就退出，这一整轮「锁住微信主窗右上角 4 个按钮」的盾就没了（winlock.log 11:13:57 / 15:00:09 / 21:58:48 三次 `XOpenDisplay(:20) failed`）。

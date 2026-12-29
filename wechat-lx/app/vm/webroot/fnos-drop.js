@@ -243,7 +243,18 @@
     if (o.retry) c.retryFn = o.retry;
     c.row.style.display = 'none';
     c.wrap.className = 'wxh-card';
-    c.wrap.style.display = 'block';
+    if (!c._t0) c._t0 = Date.now();
+    // v5.13 HIDE-03：首次显示延迟 300ms（<1s 的操作不闪进度条）；force 立即显示
+    if (o.force || c._shown) {
+      c.wrap.style.display = 'block';
+      c._shown = true;
+    } else if (!c._showTimer) {
+      c._showTimer = setTimeout(function () {
+        c._showTimer = null;
+        c._shown = true;
+        c.wrap.style.display = 'block';
+      }, PROG_DELAY_MS);
+    }
     clearTimeout(c.timer);
     c.timer = setTimeout(function () { progHide(id); }, o.ttl || 90000);   // 兜底：卡住的卡片最长 90s 自动消失
     return c;
@@ -251,7 +262,13 @@
 
   function progDone(o) {
     o = o || {};
-    var c = progShow({ id: o.id, title: o.title, stage: o.stage, msg: o.msg, pct: 100, retry: o.retry });
+    // v5.13 SIM-01/DEF-03：成功静默 —— 5 秒内完成的操作不弹卡片（toast 等显式反馈用 force:true）
+    var c0 = cards[o.id];
+    if (!o.force) {
+      var el0 = (c0 && c0._t0) ? (Date.now() - c0._t0) : 0;
+      if (!c0 || el0 < QUIET_MS) { if (c0) progHide(o.id); return c0 || null; }
+    }
+    var c = progShow({ id: o.id, title: o.title, stage: o.stage, msg: o.msg, pct: 100, retry: o.retry, force: true });
     c.wrap.className = 'wxh-card wxh-card-done';
     c.bar.style.width = '100%';
     clearTimeout(c.timer);
@@ -261,7 +278,7 @@
 
   function progFail(o) {
     o = o || {};
-    var c = progShow({ id: o.id, title: o.title, stage: o.stage || '失败', msg: o.msg, pct: o.pct, retry: o.retry });
+    var c = progShow({ id: o.id, title: o.title, stage: o.stage || '失败', msg: o.msg, pct: o.pct, retry: o.retry, force: true });
     // 返工 P3：fail 卡的「重试」由本次 fail 显式接管，不沿用同 id 旧动作（防误指）
     c.retryFn = o.retry || null;
     c.wrap.className = 'wxh-card wxh-card-fail';
@@ -274,8 +291,11 @@
   function progHide(id) {
     var c = cards[id];
     if (!c) return;
+    if (c._showTimer) { clearTimeout(c._showTimer); c._showTimer = null; }
     c.wrap.style.display = 'none';
     c.bar.style.width = '0%';
+    c._t0 = 0;
+    c._shown = false;
   }
 
   window.__wxProg = { show: progShow, update: progShow, done: progDone, fail: progFail, hide: progHide };
@@ -292,7 +312,7 @@
   }
   function apiPost(p) { return apiFetch(p, { method: 'POST' }).then(function (r) { return r.json(); }); }
 
-  function toast(msg) { progDone({ id: 'ui', title: '微信助手', stage: msg, ttl: 2200 }); }
+  function toast(msg) { progDone({ id: 'ui', title: '微信助手', stage: msg, ttl: 2200, force: true }); }
 
   // ==================== 1.5 客户端桥 window.fnosWechat（v5.4 返工：P0/P1 对接） ====================
   // 有桥（飞牛客户端 Electron）时：订阅 wechat:xfers 进度（粘贴/上传/送入/另存为）、
@@ -372,40 +392,35 @@
 
   /** wechat:xfers 事件 → __wxProg 卡片（P0-1：paste/upload/send/saveAs 全映射）
       v5.7（小欧）：补 T186 点名的 download / clipIn / synced / open 分支（FR-F5：状态变化 UI 可见） */
-  // v5.10.2：文件挂进输入框不算完 —— 用户按回车后微信自己会上传，轮询侧车 /api/send/job 的
-  // stage=upload（「微信正在上传 NN%」），直到 done/fail 才收卡片。
-  var upTimer = null;
-  function watchWxUpload(name, cid, retry) {
-    clearInterval(upTimer);
+  // v5.12.21（用户 14:49「进度条要跟操作同步、停留时间不能过长」）：
+  //   上传完成后的「正在送入微信…」阶段改为每 600ms 读侧车 /api/send/job 的 msg，把
+  //   「正在打开发送文件对话框 → 正在填入路径 → 文件已挂到输入框」真实阶段显示出来（跟操作同步）；
+  //   挂进输入框（send/sent）＝ 操作完成 → 立刻切成功卡，2.2s 后收卡（不再挂 2 分钟等「微信上传」）。
+  var sjTimer = null;
+  function stopSendWatch() { if (sjTimer) { clearInterval(sjTimer); sjTimer = null; } }
+  function watchSendJob(name, cid, retry) {
+    stopSendWatch();
     var t0 = Date.now();
-    progShow({ id: cid, title: '发送到微信', stage: '已放入输入框，按回车发送 ✓', pct: 100,
-      msg: (name || '') + ' · 微信里按回车或点「发送」', retry: retry, ttl: 120000 });
-    upTimer = setInterval(function () {
-      if (Date.now() - t0 > 30 * 60 * 1000) { clearInterval(upTimer); upTimer = null; return; }
+    var lastStg = '';
+    sjTimer = setInterval(function () {
+      if (Date.now() - t0 > 120000) { stopSendWatch(); return; }
       apiGet('/api/send/job', 4000).then(function (j) {
         var job = (j && j.job) || {};
-        var step = String(job.step || '');
-        // v5.11.2：这一单已经不在 job 里（侧车重启变 idle / 又发了别的）→ 收卡，别挂着（用户 17:23 反馈）
-        if (!job.stage || job.stage === 'idle' || (job.name && name && job.name !== name)) {
-          progHide(cid); clearInterval(upTimer); upTimer = null;
-          return;
-        }
-        if (job.stage === 'upload') {
-          progShow({ id: cid, title: '发送到微信', stage: job.msg || ('微信正在上传 ' + (job.pct || 0) + '%'),
-            pct: 60 + (job.pct || 0) * 0.4, msg: name, retry: retry, ttl: 600000 });
-          return;
-        }
-        if (job.stage === 'done' && job.ok && step.indexOf('wx upload') === 0) {
-          progDone({ id: cid, title: '发送到微信', stage: job.msg || ('已发送：' + name), msg: name, ttl: 3500 });
-          clearInterval(upTimer); upTimer = null;
-          return;
-        }
-        if (job.stage === 'fail') {
-          progFail({ id: cid, title: '发送到微信', stage: '发送失败', msg: job.msg || '', retry: retry, ttl: 15000 });
-          clearInterval(upTimer); upTimer = null;
-        }
+        var st = String(job.stage || '');
+        if (!st || st === 'idle' || st === 'done' || st === 'fail') return;
+        if (name && job.name && job.name !== name) return;
+        var stg = String(job.msg || '正在送入微信…');
+        if (job.pct != null) stg += ' ' + job.pct + '%';
+        if (stg === lastStg) return;
+        lastStg = stg;
+        progShow({ id: cid, title: '发送到微信', stage: stg, pct: 100, msg: name, retry: retry, ttl: 20000 });
       }).catch(function () {});
-    }, 1000);
+    }, 600);
+  }
+  function sendDoneCard(cid, name) {
+    stopSendWatch();
+    progDone({ id: cid, title: '发送到微信', stage: '已放入输入框，按回车发送 ✓',
+      msg: (name || '') + ' · 微信里按回车或点「发送」', ttl: 2200 });
   }
 
   function xferEvent(d) {
@@ -458,6 +473,7 @@
     if (kind === 'upload') {
       var tag = (Number(d.count) > 1 && d.index) ? ('（' + d.index + '/' + d.count + '）') : '';
       if (ph === 'failed') {
+        stopSendWatch();
         progFail({ id: 'xf-up', title: '发送到微信', stage: '上传失败', msg: hintLine(d) + tag, retry: bridgeRetry, ttl: 15000 });
         return;
       }
@@ -465,15 +481,17 @@
       progShow({ id: 'xf-up', title: '发送到微信',
         stage: (ph === 'uploaded' && lastOne) ? '正在送入微信…' : ('正在上传到 NAS ' + pct + '%'),
         pct: pct, msg: name + tag, retry: bridgeRetry, ttl: Number(d.ttl) || 135000 });
+      if (ph === 'uploaded' && lastOne) watchSendJob(name, 'xf-up', bridgeRetry);
       return;
     }
     if (kind === 'send') {
       if (ph === 'failed') {
+        stopSendWatch();
         progFail({ id: 'xf-up', title: '发送到微信', stage: '发送失败', msg: hintLine(d), retry: bridgeRetry, ttl: 15000 });
         return;
       }
-      // v5.10.2：挂上输入框后继续跟微信自己的「正在上传 NN%」
-      watchWxUpload(name, 'xf-up', bridgeRetry);
+      // v5.12.21：挂进输入框＝操作完成 → 成功卡 2.2s 收掉（不再等微信自身的上传进度）
+      sendDoneCard('xf-up', name);
       return;
     }
     if (kind === 'saveas') {
@@ -665,19 +683,15 @@
       var j = {}; try { j = JSON.parse(xhr.responseText); } catch (_) {}
       if (!j.ok) { progFail({ id: 'drop', title: '发送到微信', stage: '上传失败', msg: (j.reason || ('HTTP ' + xhr.status)), retry: retryActive }); return; }
       progShow({ id: 'drop', stage: '正在送入微信…', pct: 55, msg: st.file.name, retry: retryActive });
+      watchSendJob(st.file.name, 'drop', retryActive);
       fetch(API + '/api/send?name=' + encodeURIComponent(j.name), { method: 'POST' }).then(function (r) { return r.json(); })
         .then(function (r) {
           if (r && r.ok) {
             var job = r.job || {};
-            var staged = String(job.step || '').indexOf('staged') === 0 || job.stage !== 'done';
-            if (staged) {
-              watchWxUpload(st.file.name, 'drop', retryActive);   // v5.10.2：继续跟微信自己的上传进度
-            } else {
-              progDone({ id: 'drop', title: '发送到微信',
-                stage: (job.msg || '已发送 ✓'), msg: st.file.name, ttl: 2600 });
-            }
+            sendDoneCard('drop', st.file.name);
             active = null;
           } else {
+            stopSendWatch();
             progFail({ id: 'drop', title: '发送到微信', stage: '发送失败', msg: (r && r.reason) || '', retry: retryActive });
           }
         })
@@ -783,18 +797,14 @@
 
   function sendOne(name, tag, retry, done) {
     progShow({ id: 'pickq', stage: '正在送入微信…', pct: 55, msg: name + (tag || ''), retry: retry });
+    watchSendJob(name, 'pickq', retry);
     apiPost('/api/send?name=' + encodeURIComponent(name)).catch(function () {
       return { ok: false, reason: '本地服务无响应' };
     }).then(function (r) {
       if (r && r.ok && r.job && r.job.stage === 'done') {
-        var staged = String(r.job.step || '').indexOf('staged') === 0;
-        if (staged) {
-          watchWxUpload(name, 'pickq', retry);   // v5.10.2：继续跟微信自己的上传进度
-        } else {
-          progDone({ id: 'pickq', title: '发送到微信',
-            stage: (r.job.msg || '已发送 ✓'), msg: name, ttl: 2600 });
-        }
+        sendDoneCard('pickq', name);
       } else {
+        stopSendWatch();
         progFail({ id: 'pickq', title: '发送到微信', stage: '发送失败',
           msg: (r && (r.reason || (r.job && r.job.msg))) || '未知原因', retry: retry });
       }
@@ -964,11 +974,21 @@
 
   // ==================== 2. 微信助手面板（网页内） ====================
   var hBtn = null, hPanel = null, hOpen = false, hTab = 'history', hTimer = null;
+  var msgWarn = null;   // v5.13 FR-N09：事件源断开的提示条
   var histBox = null, histEmpty = null, cfgIn = null, cfgStatus = null, cfgHost = null;
   var opBox = null, opEmpty = null;
   var clStat = null, clEnter = null, clExit = null;
   // v5.12.7（2026-12-26 用户 m02478）：关掉「本机文件 / 本机关联程序打开」整套入口（隐藏 UI；要恢复改成 true）
   var LOCAL_FILES_UI = false;
+  // v5.13（减法需求书 v2.0 · 第一批 HIDE/DEF/SIM）：
+  //  HIDE-03：<1s 的操作不显示进度条（首次显示延迟 PROG_DELAY_MS）；SIM-01/DEF-03：成功静默（<QUIET_MS 完成不弹卡片）
+  //  HIDE-02：日志/调试入口只在诊断模式显示（连点版本号 5 次）
+  var PAGE_VERSION = '5.12.24';
+  var QUIET_MS = 5000;
+  var PROG_DELAY_MS = 300;
+  var DIAG_KEY = 'wxh-diag';
+  function diagOn() { try { return localStorage.getItem(DIAG_KEY) === '1'; } catch (_) { return false; } }
+  function setDiag(on) { try { if (on) localStorage.setItem(DIAG_KEY, '1'); else localStorage.removeItem(DIAG_KEY); } catch (_) {} }
   var locBox = null, locEmpty = null, locDir = '';
   var cfgLocalIn = null, cfgLocalStatus = null;
   var TABS = {};
@@ -1055,6 +1075,7 @@
     // v5.10.10：悬浮球扁平化但醒目 —— 白色实心对话气泡 + 蓝色三点
     hBtn = el('div', '', '');
     hBtn.className = 'wxh-fab';
+    hBtn.style.display = 'none';   // v5.13 AC-D04：面板入口收到托盘菜单「打开微信助手面板」
     hBtn.title = '微信助手';
     hBtn.setAttribute('aria-label', '微信助手');
     hBtn.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true">' +
@@ -1072,23 +1093,19 @@
     var refresh = el('button', '', '⟳');
     refresh.className = 'wxh-iconbtn';
     refresh.title = '刷新';
-    refresh.addEventListener('click', function () { loadHistory(); loadCfg(); refreshStatus(); toast('已刷新'); });
+    refresh.addEventListener('click', function () { loadHistory(); loadCfg(); toast('已刷新'); });
     var closeB = el('button', '', '✕');
     closeB.className = 'wxh-iconbtn';
     closeB.title = '关闭';
     closeB.addEventListener('click', toggleHelper);
     head.appendChild(htitle);
+    // 版本号小字（v5.13.1：用户 12:14「将操作日志加回来」—— 诊断模式门控撤回，操作日志常显）
+    var verEl = el('span', 'font-size:11px;color:#8a97a6;margin-left:6px;user-select:none', 'v' + PAGE_VERSION);
+    head.appendChild(verEl);
     head.appendChild(el('span', 'flex:1', ''));
     head.appendChild(refresh);
     head.appendChild(closeB);
     hPanel.appendChild(head);
-
-    // ---- v5.7（小欧 / AC-38 / FR-F5）：状态条——桥状态 / 剪贴板模式 / 侧车状态，关键状态变化面板可见 ----
-    var strip = el('div', 'display:flex;flex-wrap:wrap;gap:8px;padding:6px 12px;font-size:11px;' +
-      'color:#9aa7b5;border-bottom:1px solid rgba(255,255,255,.08);line-height:1.6', '');
-    strip.id = 'wxh-status-strip';
-    strip.textContent = '状态读取中…';
-    hPanel.appendChild(strip);
 
     var tabs = el('div', '', '');
     tabs.className = 'wxh-tabs';
@@ -1104,6 +1121,19 @@
     mkTab('oplog', '操作日志');
     mkTab('chatlog', '聊天记录');
     hPanel.appendChild(tabs);
+    // v5.13 FR-N09：事件源（atspi 新消息监听）断开时面板显示「消息提示不可用」
+    msgWarn = el('div', '', '消息提示不可用（新消息提示通道断开）');
+    msgWarn.className = 'wxh-empty wxh-empty-hint';
+    msgWarn.style.color = '#ffb020';
+    msgWarn.style.display = 'none';
+    hPanel.appendChild(msgWarn);
+    (function wxMsgWatchTick() {
+      apiFetch('/api/msgwatch?wait=0').then(function (r) { return r.json(); }).then(function (j) {
+        if (!j || !j.ok) return;
+        if (msgWarn) msgWarn.style.display = (j.watch === false) ? 'block' : 'none';
+      }).catch(function () {});
+      setTimeout(wxMsgWatchTick, 30000);
+    })();
 
     var body = el('div', '', '');
     body.className = 'wxh-panel-body';
@@ -1146,6 +1176,7 @@
     var setWrap = el('div', '', '');
     setWrap.id = 'wxh-tab-settings';
     setWrap.style.display = 'none';
+    // v5.12.17：用户「将中转设置恢复过来」——撤回 v5.12.13 HIDE-01 的「高级设置」折叠，中转配置直接显示
     var sLabel = el('div', '', '中转目录（NAS 上的中转文件夹，容器内 /config 下的路径）');
     sLabel.className = 'wxh-label';
     cfgIn = el('input', '', '');
@@ -1253,13 +1284,6 @@
       if (!api || !api.paste) { toast('请在飞牛客户端里使用此功能'); return; }
       try { api.paste(); toast('已把本机剪贴板送进微信输入框'); } catch (_) { toast('粘贴失败，请重试'); }
     });
-    var bSync = el('button', '', '从微信同步到本机');
-    bSync.className = 'wxh-btn';
-    bSync.addEventListener('click', function () {
-      var api = wxApiOf();
-      if (!api || !api.syncFromWechat) { toast('请在飞牛客户端里使用此功能'); return; }
-      try { api.syncFromWechat(); toast('正在把微信里的剪贴板同步到本机…'); } catch (_) { toast('同步失败，请重试'); }
-    });
     var bOpen = el('button', '', '打开本机中转目录');
     bOpen.className = 'wxh-btn';
     bOpen.addEventListener('click', function () {
@@ -1279,32 +1303,9 @@
       }).catch(function () { toast('打开目录失败'); });
     });
     cRow.appendChild(bPaste);
-    cRow.appendChild(bSync);
     if (LOCAL_FILES_UI) cRow.appendChild(bOpen);
     setWrap.appendChild(cLabel);
     setWrap.appendChild(cRow);
-
-    // ---- 5.6 标记（小欧 / 2026-12-18）：NAS 版微信助手（中转服务器网页）入口 ----
-    var nLabel = el('div', '', 'NAS 版微信助手（中转服务器网页：自定义中转目录 / 建文件夹 / 浏览 / 下载 / 上传，浏览器可直接开）');
-    nLabel.className = 'wxh-label';
-    var nRow = el('div', '', '');
-    nRow.className = 'wxh-row';
-    var bNas = el('button', '', '🗂 打开 NAS 版微信助手');
-    bNas.className = 'wxh-btn';
-    bNas.addEventListener('click', function () {
-      var u = 'wxrelay.html';
-      try { u = new URL('wxrelay.html', location.href).href; } catch (_) {}
-      try {
-        var w = window.open(u, '_blank');
-        if (!w) throw new Error('blocked');
-        toast('已在新窗口打开 NAS 版微信助手');
-      } catch (_) {
-        toast('请在浏览器打开：' + u);
-      }
-    });
-    nRow.appendChild(bNas);
-    setWrap.appendChild(nLabel);
-    setWrap.appendChild(nRow);
 
     // ---- v5.12.1（2026-12-25 用户）：去掉「QQ 截图 / QQ 录屏」按钮（页内调不起来）及其下方「送入微信」按钮 ——
     // 用户直接用 QQ 的快捷键（截图 Ctrl+Alt+A）→ 回来点「粘贴（自动识别）」；录屏 mp4 直接拖进微信窗口。
@@ -1411,7 +1412,12 @@
     document.addEventListener('keydown', function (e) {
       if (e.key === 'Escape' && hOpen) toggleHelper();
     }, true);
+    applyDiag();
     switchTab('history');
+  }
+
+  function applyDiag() {
+    // v5.13.1：操作日志已恢复常显，诊断模式不再控制任何入口（保留空函数以兼容调用点）
   }
 
   function switchTab(key) {
@@ -1431,7 +1437,6 @@
     else if (key === 'oplog') { loadOplog(); }
     else if (key === 'chatlog') { lanmodeRefresh(); }
     else { loadCfg(); loadNasUsage(); loadLocalUsage(); }
-    refreshStatus();
   }
 
   function toggleHelper() {
@@ -1444,13 +1449,11 @@
       else if (hTab === 'oplog') { loadOplog(); }
       else if (hTab === 'chatlog') { lanmodeRefresh(); }
       else { loadCfg(); loadNasUsage(); loadLocalUsage(); }
-      refreshStatus();
       hTimer = setInterval(function () {
         if (!hOpen) return;
         if (hTab === 'history') { loadHistory(); loadLocal(); }
         else if (hTab === 'oplog') { loadOplog(); }
         else if (hTab === 'chatlog') { lanmodeRefresh(); }
-        refreshStatus();   // v5.8（D10）：状态条也自动刷新
       }, 3000);
     }
   }
