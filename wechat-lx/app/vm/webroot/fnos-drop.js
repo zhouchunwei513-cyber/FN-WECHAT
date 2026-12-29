@@ -407,13 +407,15 @@
       apiGet('/api/send/job', 4000).then(function (j) {
         var job = (j && j.job) || {};
         var st = String(job.stage || '');
-        if (!st || st === 'idle' || st === 'done' || st === 'fail') return;
         if (name && job.name && job.name !== name) return;
+        if (st === 'done' && job.ok) { sendDoneCard(cid, name); return; }   // v5.12.26：完成即收卡
+        if (st === 'fail') { stopSendWatch(); progFail({ id: cid, title: '发送到微信', stage: '发送失败', msg: String(job.msg || '未知原因'), retry: retry, ttl: 8000 }); return; }
+        if (!st || st === 'idle') return;
         var stg = String(job.msg || '正在送入微信…');
         if (job.pct != null) stg += ' ' + job.pct + '%';
         if (stg === lastStg) return;
         lastStg = stg;
-        progShow({ id: cid, title: '发送到微信', stage: stg, pct: 100, msg: name, retry: retry, ttl: 20000 });
+        progShow({ id: cid, title: '发送到微信', stage: stg, pct: 100, msg: name, retry: retry, ttl: 5000 });
       }).catch(function () {});
     }, 600);
   }
@@ -435,7 +437,7 @@
         return;
       }
       if (ph && ph !== 'pasted') {
-        progShow({ id: 'paste', title: '剪贴板', stage: '正在送入微信…', pct: 20, msg: name });
+        progShow({ id: 'paste', title: '剪贴板', stage: '正在送入微信…', pct: 20, msg: name, ttl: 12000 });
         return;
       }
       if (name === '文字' || !name) {
@@ -452,7 +454,7 @@
       pXferTs = Date.now();
       // v5.8（D4）：客户端收到侧车 /api/pick → 弹本机原生文件框（wechat-bridge.pollPickFile）
       if (ph === 'dialog') {
-        progShow({ id: 'pick', title: '发送文件到微信', stage: '请在本机选择要发送的文件…', pct: 5, msg: '' });
+        progShow({ id: 'pick', title: '发送文件到微信', stage: '请在本机选择要发送的文件…', pct: 5, msg: '', ttl: 30000 });
         return;
       }
       if (ph === 'canceled') {
@@ -467,7 +469,7 @@
         progFail({ id: 'pick', title: '发送文件到微信', stage: '选择文件失败', msg: hintLine(d), ttl: 15000 });
         return;
       }
-      progShow({ id: 'pick', title: '发送文件到微信', stage: '正在处理选择的文件…', pct: pct, msg: name });
+      progShow({ id: 'pick', title: '发送文件到微信', stage: '正在处理选择的文件…', pct: pct, msg: name, ttl: 15000 });
       return;
     }
     if (kind === 'upload') {
@@ -480,7 +482,7 @@
       var lastOne = (d.index != null && d.count != null && Number(d.index) >= Number(d.count));
       progShow({ id: 'xf-up', title: '发送到微信',
         stage: (ph === 'uploaded' && lastOne) ? '正在送入微信…' : ('正在上传到 NAS ' + pct + '%'),
-        pct: pct, msg: name + tag, retry: bridgeRetry, ttl: Number(d.ttl) || 135000 });
+        pct: pct, msg: name + tag, retry: bridgeRetry, ttl: Number(d.ttl) || 12000 });
       if (ph === 'uploaded' && lastOne) watchSendJob(name, 'xf-up', bridgeRetry);
       return;
     }
@@ -627,7 +629,7 @@
         var fresh = (job.ts || 0) * 1000 >= t0 - 500;
         if (!fresh) {
           missed++;
-          if (missed >= 5 && active && !active.selfUploaded) { doSelfUpload(active); }
+          if (missed >= 5 && active && !active.selfUploaded && !xferWired) { doSelfUpload(active); }
           return;
         }
         missed = 0;
@@ -659,7 +661,7 @@
       }).catch(function () {
         missed++;
         if (missed === 3) { progShow({ id: 'drop', title: '发送到微信', stage: '连不上本地服务，将尝试直接从页面发送', pct: 10, msg: name, retry: retryActive }); }
-        if (missed >= 5 && active && !active.selfUploaded) { doSelfUpload(active); }
+        if (missed >= 5 && active && !active.selfUploaded && !xferWired) { doSelfUpload(active); }
       });
     }, 500);
     setTimeout(function () { clearInterval(timer); }, 1800000);   // v5.10.2：挂上后要跟完微信自己上传（≤30 分钟）
@@ -875,7 +877,7 @@
         EXT.done = ts;
         progFail({ id: 'ext', title: '发送到微信', stage: '发送失败', msg: job.msg || '未知原因', retry: pasteRetry });
       } else {
-        progShow({ id: 'ext', title: '发送到微信', stage: job.msg || '正在发送…', pct: job.pct || 10, msg: job.name || '' });
+        progShow({ id: 'ext', title: '发送到微信', stage: job.msg || '正在发送…', pct: job.pct || 10, msg: job.name || '', ttl: 10000 });
       }
     }).catch(function () {});
   }
@@ -983,7 +985,7 @@
   // v5.13（减法需求书 v2.0 · 第一批 HIDE/DEF/SIM）：
   //  HIDE-03：<1s 的操作不显示进度条（首次显示延迟 PROG_DELAY_MS）；SIM-01/DEF-03：成功静默（<QUIET_MS 完成不弹卡片）
   //  HIDE-02：日志/调试入口只在诊断模式显示（连点版本号 5 次）
-  var PAGE_VERSION = '5.12.24';
+  var PAGE_VERSION = '5.12.26';
   var QUIET_MS = 5000;
   var PROG_DELAY_MS = 300;
   var DIAG_KEY = 'wxh-diag';
@@ -1075,7 +1077,6 @@
     // v5.10.10：悬浮球扁平化但醒目 —— 白色实心对话气泡 + 蓝色三点
     hBtn = el('div', '', '');
     hBtn.className = 'wxh-fab';
-    hBtn.style.display = 'none';   // v5.13 AC-D04：面板入口收到托盘菜单「打开微信助手面板」
     hBtn.title = '微信助手';
     hBtn.setAttribute('aria-label', '微信助手');
     hBtn.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true">' +
@@ -2115,6 +2116,7 @@
     if (overlay) overlay.style.display = 'none';
     var f = null;
     try { f = (e.dataTransfer.files || [])[0]; } catch (_) {}
+    if (xferWired) { active = null; return; }   // v5.12.26：桥在线 → 进度/发送全交给客户端 xfers，页面不再多挂一份（重复上传+双卡根因）
     active = { file: f, name: ns[0], t0: Date.now(), selfUploaded: false, failed: false };
     progShow({ id: 'drop', title: '发送到微信', stage: '已开始，正在上传到 NAS…', pct: 3, msg: ns[0], retry: retryActive });
     poll(ns[0], Date.now());

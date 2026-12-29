@@ -2365,7 +2365,7 @@ def host_copy(src, dst):
 def click_send_btn(wid, x, y, ww, hh):
     cx = x + BTN_X
     cy = y + hh - BTN_DY
-    sh('wmctrl -i -a ' + wid + ' ; sleep 0.6', timeout=30)
+    sh('wmctrl -i -a ' + wid + ' ; sleep 0.3', timeout=30)
     sh('xdotool mousemove ' + str(cx) + ' ' + str(cy) + ' click 1', timeout=30)
     oplog('微信点击', True, arg='坐标 (%d,%d)' % (cx, cy), msg='微信「发送」按钮')
     return cx, cy
@@ -2413,7 +2413,7 @@ def open_send_dialog(wid, x, y, ww, hh):
         if dlg is not None:
             return dlg, 'ref ' + ref
         log('ref click on send-file button opened no dialog; fallback to coords')
-    sh('wmctrl -i -a ' + wid + ' ; sleep 0.5', timeout=30)
+    sh('wmctrl -i -a ' + wid + ' ; sleep 0.25', timeout=30)
     sh('xdotool mousemove ' + str(cx) + ' ' + str(cy) + ' click 1', timeout=30)
     oplog('微信点击', True, arg='坐标 (%d,%d)' % (cx, cy), msg='「发送文件」按钮（坐标点击）')
     dlg = wait_dialog(6.0)
@@ -2435,15 +2435,15 @@ def fill_path(path, mode='paste', dlg=None):
     # v5.9：dlg 是 pelorus 窗口号、不是 X11 窗口 id（wmctrl -i -a 44 是空操作），改用 look(dlg) 把对话框提到前台
     if dlg:
         look(dlg)
-        time.sleep(0.4)
+        time.sleep(0.2)
     if mode == 'type':
         sh('xdotool key --clearmodifiers ctrl+a', timeout=30)
-        sh('xdotool type --delay 150 ' + shell_q(path) + ' ; sleep 0.8', timeout=90)
+        sh('xdotool type --delay 150 ' + shell_q(path) + ' ; sleep 0.4', timeout=90)
         return 'type'
     # 剪贴板粘贴：xdotool type 对中文会丢字（实测 "小店二安装明细.xls" 少了一个「装」）
     rc, out, err = sh('if command -v xclip >/dev/null 2>&1; then printf %s ' + shell_q(path) +
-                      ' | xclip -selection clipboard && sleep 0.4 && xdotool key --clearmodifiers ctrl+a && sleep 0.25' +
-                      ' && xdotool key --clearmodifiers ctrl+v && sleep 0.8 && echo PASTED; else echo NO_XCLIP; fi', timeout=60)
+                      ' | xclip -selection clipboard && sleep 0.2 && xdotool key --clearmodifiers ctrl+a && sleep 0.15' +
+                      ' && xdotool key --clearmodifiers ctrl+v && sleep 0.4 && echo PASTED; else echo NO_XCLIP; fi', timeout=60)
     if 'PASTED' in (out or ''):
         return 'paste'
     log('clipboard paste unavailable: ' + ((err or '') + (out or ''))[:160])
@@ -2576,13 +2576,13 @@ def send_fill_ref(dlg, path):
         return False
     r = save_tool('type', {'ref': fld[0], 'text': path, 'replace': True})
     log('send: type ref=' + fld[0] + ' -> ' + str(r)[:120])
-    time.sleep(0.5)
-    if not wait_path_filled(dlg, path, 2.0):
+    time.sleep(0.25)
+    if not wait_path_filled(dlg, path, 1.2):
         log('send: ref type not confirmed in dialog ' + str(dlg))
         return False
     # 实测（v5.10）：点「打开」按钮不会关闭对话框，回车才会确认路径
     sh('xdotool key Return', timeout=30)
-    time.sleep(1.2)
+    time.sleep(0.5)
     return True
 
 
@@ -2697,7 +2697,7 @@ def _send_file(name):
         return False
     area, wid, x, y, ww, hh, title, widnum = w
     set_job(pct=18, msg='正在激活微信窗口', step='win ' + wid + ' ' + str(ww) + 'x' + str(hh) + '+' + str(x) + '+' + str(y))
-    sh('wmctrl -i -a ' + wid + ' ; sleep 0.6', timeout=30)
+    sh('wmctrl -i -a ' + wid + ' ; sleep 0.3', timeout=30)
     before = chat_text()
     if before and send_btn_state(before) is None:
         log('send: no chat open (chat_text len=%d main=%r head=%r)' % (len(before), pelorus_main(), before[:160]))
@@ -2726,23 +2726,23 @@ def _send_file(name):
                 log('send: ref fill failed in dialog ' + str(dlg))
         else:
             used = fill_path(path, mode, dlg=dlg)
-            if not wait_path_filled(dlg, path, 3.0):
+            if not wait_path_filled(dlg, path, 1.5):
                 log('fill not confirmed in dialog ' + str(dlg) + ' mode=' + str(used))
                 set_job(pct=50, msg='路径没填进对话框，正在重试', step='fill-unconfirmed ' + str(used))
                 used = None
             if used:
                 sh('xdotool key Return', timeout=30)
-                time.sleep(1.3)
+                time.sleep(0.6)
         if not dialog_ids():
             # 对话框关了：用「发送」按钮是否可用判断是否真的挂上了（待发附件不会出现在无障碍文本里）
             # v5.10.1：刚挂上时「发送」按钮可能晚 1~2 秒才可用（65MB PDF 实测），改成轮询 2.4s；
             # 若微信弹了模态提示框（>1G 等）就立刻收掉并报真实原因。
             after = chat_text()
             st = send_btn_state(after)
-            for _ in range(6):
+            for _ in range(8):
                 if st is True or st is None or wx_popup_ids():
                     break
-                time.sleep(0.4)
+                time.sleep(0.25)
                 after = chat_text()
                 st = send_btn_state(after)
             if st is True:
@@ -2764,7 +2764,7 @@ def _send_file(name):
             dismiss_dialogs()
         if i == len(modes) - 1:
             break
-        time.sleep(0.6)
+        time.sleep(0.3)
         dlg, how = open_send_dialog(wid, x, y, ww, hh)
         if dlg is None:
             dismiss_wx_popup()
