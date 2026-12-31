@@ -285,6 +285,13 @@ def hoff_scan():
         low = nm.lower()
         if low.endswith(HOFF_SKIP_EXT) or low.endswith('-wal') or low.endswith('-shm'):
             continue
+        # v5.12.29（2026-12-30 用户「未操作却一直提示收到文件」）：微信「导入聊天记录」会把手机历史文件
+        # 按**原月份**目录写回 msg/file/YYYY-MM/ 并刷新 mtime（实测 22:09 起导入 2022~2024 的老文件，
+        # mtime 全是新的）→ 只按 mtime 判「新文件」会把几千个旧文件当新收到的推送。
+        # 真·新收到的文件一定落在当月目录 → 只认当月目录（月份边界最多漏 1 分钟）。
+        _mm = re.search(r'/msg/file/(\d{4})-(\d{2})/', fp)
+        if _mm and (_mm.group(1) + '-' + _mm.group(2)) != time.strftime('%Y-%m'):
+            continue
         if size > HOFF_MAX_MB * 1024 * 1024:
             continue
         with HLOCK:
@@ -2189,6 +2196,26 @@ def save_handle(wid, title):
     if 'ERR' in save_tool('type', {'ref': fld[0], 'text': target, 'replace': True}):
         log('save: type failed')
     time.sleep(0.6)
+    # v5.13.x（2026-12-31 09:19 用户「点另存为会失败，再试一次成功」）：对话框刚打开时文件列表还没加载完
+    #   （a11y 里没有文件条目）→ 这时 type 进去的路径会在加载完成时被重置回默认文件名 → 点保存就存到
+    #   默认目录（/config/Desktop/原名）→ outbox 收不到 → 判失败。这里 look 回读文件名框确认还是目标路径，
+    #   不是就重填（look 会让旧 ref 失效，所以顺手把 btn/fld 换成新的）。
+    for _v in range(3):
+        _t = look(wid) or ''
+        _refs = save_look_refs(_t)
+        _f = save_pick_field(_refs)
+        _b = save_pick_button(_refs)
+        _cur = _f[1] if _f else ''
+        if target in _cur:
+            fld = _f or fld
+            btn = _b or btn
+            break
+        log('save: field verify got=' + repr(_cur[:100]) + ' -> retype')
+        if _f:
+            save_tool('type', {'ref': _f[0], 'text': target, 'replace': True})
+            fld = _f
+            btn = _b or btn
+        time.sleep(0.6)
     hit = 'none'
     for attempt in range(3):
         if btn:
@@ -3542,6 +3569,12 @@ def clipwatch_loop():
 #   网卡（eth1），并把 255.255.255.255/32、224.0.0.0/4 路由指到 eth1，让同 WiFi 的手机能
 #   发现它；退出时断开网卡并把临时网络删掉。docker 命令跑在宿主机（侧车是宿主机 root 进程）。
 LANNET = os.environ.get('WX_LAN_NET', 'wx-lan')
+# v5.12.29（2026-12-29 家里机：同网模式期间微信窗打不开 ERR_CONNECTION_TIMED_OUT）：
+#   容器挂上 macvlan（eth1）后内核自动多一条「<LAN网段> dev eth1」直连路由 → 从 LAN 进来的连接
+#   （docker 发布的 6081/6083，客户端用 NAS 的 LAN IP）回包被它抢走，以 eth1 的 LAN 地址发出 →
+#   对端收不到 → 超时。给「源地址 = 容器 docker 网桥地址」的包单独一张路由表（默认走 eth0），
+#   容器自己发起的 LAN 流量（源地址是 eth1 的 LAN IP）不匹配，照旧走 eth1。
+LANRT_TBL = os.environ.get('WX_LANMODE_RT_TABLE', '88')
 # v5.12.2（2026-12-25 用户）：1 小时一刀切不够（网络拥堵 / 聊天记录太大）→ 改成「空闲超时」：
 #   LANMODE_TTL 秒内没有流量才自动退出；容器 LAN 网卡还在收/发就自动续时（LANMN['last']）。
 #   单次最长 LANMODE_MAX 秒（默认 6 小时）到点强制退出，防忘关。
@@ -3645,6 +3678,57 @@ def _ctr_pid():
     return out.strip() if rc == 0 else ''
 
 
+def _ctr_eth0_info():
+    """v5.12.29：容器主网卡（docker 桥，默认路由那条）的 网卡名/IP/网关 —— 同网模式回程策略路由用。"""
+    pid = _ctr_pid()
+    if not pid or pid == '0':
+        return '', '', ''
+    rc, out, _ = _hr(['nsenter', '-t', pid, '-n', 'ip', 'route', 'show', 'default'])
+    dev = ''; gw = ''
+    for ln in (out or '').splitlines():
+        m = re.search(r'default via (\S+) dev (\S+)', ln)
+        if m:
+            gw = m.group(1)
+            dev = m.group(2).split('@')[0]
+            break
+    if not dev:
+        return '', '', ''
+    rc, out2, _ = _hr(['nsenter', '-t', pid, '-n', 'ip', '-o', '-4', 'addr', 'show', 'dev', dev])
+    m = re.search(r'inet (\d+\.\d+\.\d+\.\d+)/', out2 or '')
+    return dev, (m.group(1) if m else ''), gw
+
+
+def _lanmode_policy_on():
+    """v5.12.29：给容器加回程策略路由（源地址=docker 网桥地址的包仍走 eth0）。可重复调用。"""
+    pid = _ctr_pid()
+    if not pid or pid == '0':
+        return False
+    dev0, ip0, gw0 = _ctr_eth0_info()
+    if not (dev0 and ip0 and gw0):
+        log('lanmode: policy-route skipped (eth0 info missing: dev=' + str(dev0) + ' ip=' + str(ip0) + ' gw=' + str(gw0) + ')')
+        return False
+    _hr(['nsenter', '-t', pid, '-n', 'ip', 'rule', 'del', 'from', ip0, 'lookup', LANRT_TBL])
+    _hr(['nsenter', '-t', pid, '-n', 'ip', 'route', 'replace', 'default', 'via', gw0, 'dev', dev0, 'table', LANRT_TBL])
+    _hr(['nsenter', '-t', pid, '-n', 'ip', 'rule', 'add', 'from', ip0, 'lookup', LANRT_TBL, 'pref', '100'])
+    _rcR, outR, _eR = _hr(['nsenter', '-t', pid, '-n', 'ip', 'rule', 'show'])
+    log('lanmode: policy-route from ' + ip0 + ' table ' + LANRT_TBL + ' via ' + gw0 + ' dev ' + dev0
+        + ' | rules=' + ' '.join((outR or '').split())[:240])
+    return True
+
+
+def _lanmode_policy_off():
+    """v5.12.29：撤掉同网模式加的策略路由（rule + 表 LANRT_TBL）。"""
+    pid = _ctr_pid()
+    if not pid or pid == '0':
+        return False
+    _d0, ip0, _g0 = _ctr_eth0_info()
+    if ip0:
+        _hr(['nsenter', '-t', pid, '-n', 'ip', 'rule', 'del', 'from', ip0, 'lookup', LANRT_TBL])
+    _hr(['nsenter', '-t', pid, '-n', 'ip', 'route', 'flush', 'table', LANRT_TBL])
+    log('lanmode: policy-route removed from=' + str(ip0))
+    return True
+
+
 def _ctr_iface_for(ip):
     pid = _ctr_pid()
     if not pid or pid == '0':
@@ -3697,6 +3781,11 @@ def lanmode_enter():
             st['already'] = True
             LANMN['since'] = LANMN.get('since') or time.time()
             LANMN['last'] = time.time()   # v5.12.2：再点一次「进入」= 续时
+            # v5.12.29：已在同网模式也补一次回程策略路由（旧版侧车进过 / 侧车重启过的情况）
+            try:
+                _lanmode_policy_on()
+            except Exception as ex:
+                log('lanmode: policy-route error ' + repr(ex)[:160])
             return st
         host = st.get('lan') or {}
         if not host or not host.get('ip'):
@@ -3737,6 +3826,11 @@ def lanmode_enter():
             # 容器里没有 ip 命令 → 宿主 nsenter 进容器 netns 加路由：全局广播 + 组播走新网卡
             _hr(['nsenter', '-t', pid, '-n', 'ip', 'route', 'replace', '255.255.255.255/32', 'dev', iface])
             _hr(['nsenter', '-t', pid, '-n', 'ip', 'route', 'replace', '224.0.0.0/4', 'dev', iface])
+            # v5.12.29：回程策略路由——docker 网桥地址发出的包仍走 eth0（否则 LAN 客户端访问 6081/6083 超时）
+            try:
+                _lanmode_policy_on()
+            except Exception as ex:
+                log('lanmode: policy-route error ' + repr(ex)[:160])
         LANMN['since'] = time.time()
         LANMN['last'] = LANMN['since']
         LANMN['act'] = 0.0
@@ -3784,6 +3878,11 @@ def close_import_windows():
 
 def lanmode_exit():
     with LANMODE_LOCK:
+        # v5.12.29：先撤掉同网模式加的策略路由（rule + 表 88），再断 macvlan 网卡，别留残留规则
+        try:
+            _lanmode_policy_off()
+        except Exception as ex:
+            log('lanmode: policy-route remove error ' + repr(ex)[:160])
         rc, out, err = _hr(['docker', 'network', 'disconnect', '-f', LANNET, CONTAINER])
         _hr(['docker', 'network', 'rm', LANNET])
         LANMN['since'] = 0.0
@@ -4725,6 +4824,11 @@ def main():
     threading.Thread(target=bubbles_bg, daemon=True).start()
     threading.Thread(target=sweep_loop, daemon=True).start()
     threading.Thread(target=lanmode_watch, daemon=True).start()
+    try:   # v5.12.29：侧车重启时同网模式仍开着 → 把回程策略路由补上
+        if lanmode_status().get('on'):
+            _lanmode_policy_on()
+    except Exception as ex:
+        log('lanmode: startup policy-route error ' + repr(ex)[:160])
     threading.Thread(target=winwatch_loop, daemon=True).start()
     threading.Thread(target=oprec_loop, daemon=True).start()
     threading.Thread(target=msgwatch_loop, daemon=True).start()

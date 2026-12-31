@@ -169,6 +169,8 @@ start_container(){
     -e AUTO_START_WECHAT=true \
     -e SELKIES_WEB_ROOT=/opt/webroot \
     -e SELKIES_KEYFRAME_INTERVAL=2 \
+    -e SELKIES_VIDEO_BITRATE="8000,4000-20000" \
+    -e SELKIES_FRAMERATE="60,8-60" \
     -v "$DATA:/config" -v "$ENTRY_FILE:/wechat-container-start:ro" -v "$APPDEST/vm/fitwin.sh:/opt/fitwin.sh:ro" -v "$APPDEST/vm/winlock.py:/opt/winlock.py:ro" \
     -v "$APPDEST/vm/webroot:/opt/webroot:ro" \
     "$IMAGE" >> "$LOG" 2>&1

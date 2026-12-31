@@ -1,3 +1,90 @@
+## v5.12.32（2026-12-31）
+
+用户 09:28「微信文件点另存为会失败，再试一次后成功」。
+
+- **日志**：09:19:48 第一次另存（对话框 id=29，a11y len=639，**文件列表还没有条目**）→ type 路径
+  `/config/relay/outbox/wxdl-1798679988752.docx` → `commit try 1 -> Done.` → 但 09:20:13 `save: nothing landed in outbox`；
+  事后发现文件被存到**默认目录的原名** `Desktop/16个直埋开口.docx`（09:19:51）。09:20:14 第二次（a11y len=835，有文件条目）同样流程成功。
+- **根因**：另存为对话框刚打开、目录列表还没加载完时，type 进去的路径会被加载完成重置回默认文件名 →
+  点保存就落到默认目录（/config/Desktop/原名），outbox 收不到 → 判失败。
+- **修**：`save_handle()` 在 type 之后 `look()` 回读文件名框，确认里面还是目标路径；不是就重填（顺带刷新 btn ref）。
+- manifest 5.12.31 → 5.12.32；wxsidecar.py md5 `485512628769924f1d818f6269629d5f` 已热部署（pid 1810423）。
+
+## v5.12.31（2026-12-30）
+
+用户 09:35「微信视频文件单击点开后，预览闪退；另外输入框发送表情，点不开」。
+
+- **表情点不开（已修）**：`fitwin.sh` 每 2s 把标题匹配 `微信|WeChat|Wechat|wechat` 的窗口全 maximize ——
+  **小写 `wechat` 是表情面板/提示弹框等 popup**：表情面板 466x466 弹出后 1 秒内被拉成 1202x692，随即被微信关掉
+  （fitwin.log：`09:34:05 maximize 18874654 wechat` = 表情面板）。
+  修：只认 `微信|WeChat|Wechat`（去掉小写 wechat）+ 宽 ≥600 才最大化。
+  ⚠️ 容器把 `/opt/fitwin.sh` 以**单文件 bind-mount**（旧 inode），宿主 `cp` 覆盖换了 inode 容器看不到 → 已把修好的脚本
+  `docker cp` 到容器 `/tmp/fitwin_fixed.sh` 并重启守护（pid 3495323）；宿主 `/vol3/@appcenter/wechat/vm/fitwin.sh` 已更新，
+  下次容器重建自然用新版。验证：再点表情 → 面板保持 466x466 可滚动/可点，不再被最大化（fitwin.log 无新 maximize）。
+- **视频预览**：那条 00:16 的视频消息微信自己显示「视频已过期或被清理」（a11y 09:33:29 起多次）—— 微信本地没有该视频文件
+  （可能昨晚「导入聊天记录」只带了消息/缩略图，或微信已清理），所以点开只看到“已过期”，不是我们这边坏了。
+- manifest 5.12.30 → 5.12.31。
+
+## v5.12.30（2026-12-30）
+
+用户 09:20「我未进行文件的操作，为什么一直提示收到文件」（微信助手传输历史里 09:18–09:19 一大堆「微信→本机 … 完成」）。
+
+- **根因**：昨晚 22:09 起的「导入聊天记录」在把手机历史文件按**原月份目录**写回 `xwechat_files/…/msg/file/2024-04/`、`2022-06/` 等
+  并刷新 mtime 成当前时间；`hoff_scan()` 只按「mtime 比侧车启动新」判新收到 → 把 2022~2024 的老文件全当成「新收到的微信文件」推送
+  （12-29 22:23 起持续到 12-30 09:22，共 4988 条；`transfers.jsonl` 5250 行里占 4988 行）。
+- **修**：`hoff_scan()` 增加月份目录闸门 —— `re.search(r'/msg/file/(\d{4})-(\d{2})/', fp)` 的月份 ≠ 当月 → 跳过
+  （真·新收到的文件一定落在当月目录；导入的历史件落原月份目录）。
+- 顺带清理：`transfers.jsonl` 里 4988 条旧月份误报已剔除（余 262 行；备份 `transfers.jsonl.bak-20261230-import97`）。传输历史不再刷屏。
+- manifest 5.12.29 → 5.12.30；wxsidecar.py md5 `480248157cda66896d7ae5a6f58e56b8` 已热部署（pid 299666）。
+
+## v5.12.29（2026-12-29）
+
+用户 21:36「家里机微信通过快捷方式打不开」（家里机客户端日志：`appwin.load.fail ... ERR_CONNECTION_TIMED_OUT` on `https://192.168.31.101:6081/`）。
+
+- **根因**：21:32:00 在微信助手面板点了「进入聊天记录同网模式」→ 容器挂上 macvlan `wx-lan`（192.168.31.250, eth1），
+  容器内核自动多一条 `192.168.31.0/24 dev eth1` 直连路由 → 从 LAN 进来的连接（docker 发布的 6081/6083，
+  客户端用 NAS 的 LAN IP 访问）**回包被 eth1 抢走**、以 eth1 的 192.168.31.x 源地址发出 → 对端收不到 → 超时。
+  同网模式期间（busy=true 会一直续时、TTL 不会自己到期）LAN 客户端就再也打不开微信。
+  只有走 tailscale IP（100.106.124.125）的机器不受影响。
+- **修**（`app/sidecar/wxsidecar.py`）：
+  - `lanmode_enter()`：macvlan 接好后，给容器加**策略路由** —— `ip rule add from <容器 eth0 IP> lookup 88 pref 100`
+    + 表 88 `default via <docker 网关> dev eth0`。源地址是 docker 网桥地址的包（即 LAN 入站连接的回包）
+    仍走 eth0；容器自己发起的 LAN 流量源地址是 eth1 的 LAN IP，不匹配这条规则，照旧走 eth1（同网模式不受影响）。
+  - `lanmode_exit()`：先撤 rule + flush 表 88，再断 macvlan 网卡。
+  - 新增 `_ctr_eth0_info()`（nsenter 读容器 eth0 网卡/IP/网关）。
+- 现场处置：家里机 21:32 进过同网模式 → 已调 `/api/lanmode/exit` 退出并验证 6081 恢复；重开微信窗 824ms 加载成功。
+
+## v5.12.28（2026-12-29）
+
+用户 17:16「刚发了 3 个文件，又触发了画面马赛克（模糊）」。
+
+- 日志：17:14:39Z→42Z（北京 17:14）`Congestion control[primary]: video bitrate 50000 -> 22806 kbps` → `26831 -> 2000 kbps`
+  —— v5.12.27 的 2000 kbps 地板生效了（没再掉到 100），但画面还是马赛克。
+- **根因**：客户端选的是 **240 fps**（`settings applied for 'primary': 992x692, h264enc 50000 kbps, 240 fps`）——
+  2000 kbps ÷ 240 fps ≈ 8 kbps/帧，必然糊/马赛克；地板 2000 不够，帧率也没设上限。
+- **修**：`cmd/main` 的 `docker run`：
+  - `SELKIES_VIDEO_BITRATE="8000,4000-20000"`（地板 2000→4000；上限 50000→20000）
+  - 新增 `SELKIES_FRAMERATE="60,8-60"`（帧率上限 60，客户端请求的 240 被 selkies sanitize 夹到 60）
+  - 生效验证：`settings applied for 'primary': 992x692, h264enc 20000 kbps, 60 fps`、`Stream settings active -> FPS: 60.0 | CBR 20000`。
+- **顺带修掉重启 selkies 的副作用**：重启前把当前 `DBUS_SESSION_BUS_ADDRESS` 写进 container-env，selkies-wm 会复用它
+  （上游 session.rs：环境里有 bus 就不再 `dbus-daemon --session` 新起一条）→ 不再产生新 AT-SPI 总线，微信无障碍不受影响
+  （重启后 `look` 2418 字、msgwatch 正常，微信不用再重启）。
+- manifest 5.12.27 → 5.12.28。
+
+## v5.12.27（2026-12-29）
+
+用户 16:00「有时候画面会很糊，尤其是发送大的文件后」（附截图）。
+
+- **根因（selkies 容器日志坐实）**：selkies 的视频「拥塞控制」在链路被占满时把码率一路压到**下限 100 kbps**
+  且恢复很慢 —— `07:57:36Z`（北京 15:57，用户刚转发大文件）日志：
+  `Congestion control[primary]: video bitrate 50000 -> 100 kbps (... 90 kbps delivered ...)`，
+  随后 `390 -> 166`、`170 -> 100` 并伴 `frame … lost by a client / left out by a relay`。
+  100 kbps 编 992x692 画面必然糊。
+- **修**：`cmd/main` 的 `docker run` 增加 `-e SELKIES_VIDEO_BITRATE="8000,2000-50000"`
+  （初始 8 Mbps，允许范围 2–50 Mbps）—— 拥塞控制最多把码率降到 **2000 kbps**（文字仍清晰），
+  不再掉到 100 kbps。
+- manifest 5.12.26 → 5.12.27。
+
 ## v5.12.26（2026-12-29）
 
 用户 13:59 三条：① 操作速度 ② 点发送文件/复制发送文件触发 2 次以上发送 ③ 进度条长时间挂面板。

@@ -18,10 +18,13 @@ while :; do
   # 2) 微信主窗：去全屏、补最大化
   for wid in $(xdotool search --class wechat 2>/dev/null); do
     nm=$(xdotool getwindowname "$wid" 2>/dev/null)
-    case "$nm" in 微信|WeChat|Wechat|wechat) ;; *) continue ;; esac
+    # v5.12.31：只认中文主窗标题（微信/WeChat/Wechat）；小写 wechat 是表情面板 / 提示弹框等 popup
+    #   —— 以前被这里一起 maximize 成 1202x692，表情面板一弹就变形/消失（「输入框表情点不开」）。
+    case "$nm" in 微信|WeChat|Wechat) ;; *) continue ;; esac
     read -r ww hh <<<"$(xdotool getwindowgeometry --shell "$wid" 2>/dev/null | awk -F= '/^WIDTH=/{w=$2}/^HEIGHT=/{h=$2}END{print w, h}')"
     [ -n "$ww" ] || continue
     [ "$ww" -ge 200 ] || continue
+    [ "$ww" -ge 600 ] || continue   # v5.12.31：小窗（表情面板 466x466 等）不最大化
     st=$(xprop -id "$wid" _NET_WM_STATE 2>/dev/null)
     case "$st" in
       *_NET_WM_STATE_FULLSCREEN*) wmctrl -i -r "$wid" -b remove,fullscreen 2>/dev/null; log "unfullscreen $wid" ;;
